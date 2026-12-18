@@ -1,0 +1,47 @@
+---
+title: "macOS"
+description: "在 Apple Silicon 或 Intel Mac 上安装 Magnitude。"
+---
+
+> 译自 [docs/installation/macos.mdx](../../docs/installation/macos.mdx)｜基线 commit `6e51686`｜2026-12-13 译｜[索引与约定](../INDEX.md)
+
+## 系统要求
+
+- macOS 15 Sequoia 或更高版本。
+- 一台 Apple Silicon 或 Intel Mac。
+- 供应用与你下载的模型使用的空闲磁盘空间。
+
+Apple Silicon 使用 Metal GPU 加速。Intel Mac 使用 CPU 推理。内存与性能指导见[硬件](../hardware.mdx)。
+
+## 下载安装程序
+
+1. 访问[下载 Magnitude](https://magnitude.dev/download?os=macos#downloads)。
+2. 选择适合你 Mac 的下载。不确定时，打开**苹果菜单 → 关于本机**：名为 Apple M1、M2 或其他 M 系列的芯片就是 Apple Silicon；Intel 处理器用 Intel 下载。
+3. 打开 `.dmg`，把 **Magnitude** 拖进**应用程序**。
+4. 从应用程序打开 Magnitude，然后跟随[快速上手](../get-started.mdx)。打开应用会注册 CLI；`magnitude` 命令要用新终端。
+
+## 从终端安装
+
+要从终端安装桌面应用：
+
+```sh
+curl -fsSL https://magnitude.dev/install.sh | sh -s -- --desktop
+```
+
+安装器自动选择 Apple Silicon 或 Intel，校验下载，把 Magnitude 安装到 `/Applications`，并注册 `magnitude` CLI。打开新终端来使用这个命令。
+
+## 仅安装 CLI
+
+对于不带桌面应用、专门服务其他电脑或应用的 Mac：
+
+```sh
+curl -fsSL https://magnitude.dev/install.sh | sh
+```
+
+这只安装 CLI，装到 `~/.magnitude/cli`，`magnitude` 命令在 `~/.magnitude/bin`。它不需要管理员密码，并在 `magnitude serve` 运行时自我更新。打开新终端，然后运行 `magnitude serve`。要让它在后台运行，见[仅 CLI](cli-only.mdx#让它在后台运行)。之后安装桌面应用会替换仅 CLI 的安装。
+
+## 更新与卸载
+
+用 **Settings → About** 检查更新、切换或回退到特定版本，或固定当前发布版（存为 `~/.magnitude/config.json` 里的 `"pinnedVersion"`）。你也可以在安装时用 `--desktop --version <version>` 固定，或在终端里用 `magnitude update install <version>`、`magnitude update pin` 与 `magnitude update unpin`。重启更新会停止正在运行的模型与服务。
+
+要移除应用，退出 Magnitude 并把它从应用程序移到废纸篓。要移除仅 CLI 的安装，见[仅 CLI](cli-only.mdx#卸载)。你下载的模型与设置单独存放在 `~/.magnitude` 下；移除应用不意味着这些数据已被删除。打算重装的话就保留那个文件夹。

@@ -1,0 +1,129 @@
+---
+title: "网络访问"
+description: "通过你的网络或 SSH 隧道连接到 Magnitude。"
+---
+
+> 译自 [docs/api/network-access.mdx](../../docs/api/network-access.mdx)｜基线 commit `6b15ae63`（2026-12-14 随上游 main 重译）｜2026-12-13 译｜[索引与约定](../INDEX.md)
+
+默认情况下，API 只在运行 Magnitude 的电脑上可用。网络访问让推理 API 对你网络上的其他设备可用。默认情况下，Magnitude Web 界面仍只在运行 Magnitude 的电脑本地（或经 [SSH 隧道](#ssh-隧道)到达）；你可以选择通过 **Remote web interface**（`network.remoteApp`）在远程提供它，用你的网络 API 密钥登录。在 [Docker](../installation/docker.mdx) 中，容器总是用容器的网络密钥提供浏览器应用。
+
+要搭一台专门服务其他电脑的机器，在它上面安装[仅 CLI](../installation/cli-only.mdx)。
+
+## 启用网络访问
+
+### 在应用里
+
+1. 打开 **Settings → Network** 并开启 **Network access**。
+2. 选择一个 **Address**。**All interfaces** 服务这台电脑所在的每个网络；选定一个地址则只服务那个网络。
+3. 复制 **API key**。其他设备在每个请求里发送它。
+4. 出现 **Restart to apply your changes** 提示时重启 Magnitude。
+5. 复制 **Reachable at** URL，它在 Magnitude 开始服务该网络后出现。
+
+服务第一次在一个网络上监听时，macOS 或 Windows 可能询问是否允许传入连接。允许它们。
+
+### 配置文件
+
+或者向 `~/.magnitude/config.json`（Windows 上为 `%USERPROFILE%\.magnitude\config.json`）添加一个带长随机生成密钥的 `network` 对象，然后重启 Magnitude：
+
+```json
+{
+  "network": {
+    "enabled": true,
+    "apiKey": "YOUR_LONG_RANDOM_KEY"
+  }
+}
+```
+
+所有字段在[配置文件](../reference/configuration-file.mdx)中都有说明。
+
+## 选择地址
+
+| 连接 | 地址 |
+| --- | --- |
+| 同一本地网络 | 服务器的 Wi-Fi 或以太网 IP，如 `192.168.1.20`。服务器加入另一个网络时它可能变化。 |
+| 私有网络（如 Tailscale） | 服务器在该网络上的地址，如 `100.x.y.z`。两台电脑都必须接入它。 |
+
+在 Settings 里选中那个地址，或把它用作 `network.bind`。用 `http://ADDRESS:10100/inference/v1` 作为基础 URL。不在家时，私有网络可以让服务器保持可达。
+
+## 从其他设备打开应用
+
+在直接运行 Magnitude 的电脑上，默认情况下网络访问只暴露推理端点（`/inference/v1` 与 `/inference/anthropic`），不暴露浏览器应用或应用控制。你可以使用 [SSH 隧道](#ssh-隧道)，也可以选择让 Web 界面经网络提供：
+
+1. 在 **Settings → Network**（**Network access** 已开启）里打开 **Remote web interface**——或在 `config.json` 的 `network` 下设置 `"remoteApp": true`。
+2. 把 **Address** 绑定到私有网络接口（如你的 Tailscale IP `100.x.y.z`），而不是 **All interfaces**。
+3. 重启 Magnitude，然后在浏览器打开 `http://ADDRESS:10100`（或你的 Tailscale MagicDNS 名 `http://HOST.ts.net:10100`），用你的 **API key** 登录。
+
+Magnitude 跑在 [Docker](../installation/docker.mdx) 里时，浏览器应用总是在 `:10100` 上启用，用容器的 **network key**。
+
+任何拿到网络 API 密钥的人都可以登录远程 Web 界面，下载并加载模型、聊天、查看用量、复制 agent 设置提示。主机级控制（网络访问设置、自动更新、登录时启动与 GPU 选择）仍然仅限运行 Magnitude 的那台机器。
+
+- 远程 Web 登录始终要求 `network.apiKey`，即使推理的 `network.requireApiKey` 为 `false`。
+- 已登录的浏览器保持登录，直到 30 天未使用。**Settings → About → Sign out** 可提前结束。
+- Magnitude 重启时浏览器保持登录；`network.apiKey`（或 `MAGNITUDE_NETWORK_KEY`）变化时登出。
+- 五次错误密钥之后，每次再尝试的等待时间更长，最长一分钟。
+
+连接是纯 HTTP。在你信任的网络或私有网络（如 Tailscale）上使用它，或在 Magnitude 前面放一个 HTTPS 反向代理（如 Tailscale Serve）；如果它的名字不是 `.ts.net` 名，把该名字加进 [`network.allowedHosts`](#自定义主机名)。
+
+## SSH 隧道
+
+让 Magnitude 在服务器上保持运行。在你自己的电脑上运行：
+
+```sh
+ssh -N -L 10101:127.0.0.1:10100 user@server
+```
+
+在客户端里用 `http://127.0.0.1:10101/inference/v1`。SSH 把那个本地端口转发到服务器上的 Magnitude。网络访问可以保持关闭，通过隧道也不需要 Magnitude API 密钥。如果客户端要求一个密钥，任何值都行。通过隧道时，`http://127.0.0.1:10101` 还能免登录打开应用，因为 Magnitude 把这个连接看作来自服务器本身。
+
+使用推理期间保持隧道运行。你必须能通过 SSH 到达服务器，例如经你的本地网络或 Tailscale。
+
+## 容器
+
+从这台电脑上的容器里，用 `http://host.docker.internal:10100/inference/v1` 加 API 密钥。网络访问必须开启，因为容器是从它自己的地址连接的。
+
+要把 Magnitude 本身跑在容器里，见 [Docker](../installation/docker.mdx)。
+
+## Windows 与 WSL
+
+镜像与 NAT 网络见 [Windows 与 WSL](windows-wsl.mdx)。
+
+## 配置应用或 agent
+
+用服务器 URL 作为基础 URL、它的 API 密钥作为密钥。对于不是受支持 agent 的应用，设置与[其他 agent](../integrations/other-agents.mdx)相同，用网络地址替换 `127.0.0.1`。
+
+要在另一台设备上配置受支持的 agent，从该设备的浏览器里用 **Connections** 中的 **Copy setup prompt**，或者自己写它的配置。每个 agent 页面都在 **Configuration** 下显示配置块。把 `ADDRESS` 换成服务器地址、`API_KEY` 换成 API 密钥、`MODEL_ID` 换成模型的确切 ID；上下文窗口从 `magnitude models show MODEL_ID` 获取。
+
+- [Pi](../integrations/pi.mdx#配置)
+- [OpenCode](../integrations/opencode.mdx#配置)
+- [Hermes](../integrations/hermes.mdx#配置)
+- [OpenClaw](../integrations/openclaw.mdx#配置)
+- [Codex](../integrations/codex.mdx#配置)
+- [Claude Code](../integrations/claude-code.mdx#配置)
+- [Oh My Pi](../integrations/oh-my-pi.mdx#配置)
+- [Cline](../integrations/cline.mdx#配置)
+
+Codex 与 Claude Code 把托管模型经 Magnitude 的本地网关路由，即运行在它们自己电脑上的那个 Magnitude。从另一台设备连到服务器时，只有服务器的本地模型对它们可用。
+
+## 检查连接
+
+从另一台设备：
+
+```sh
+curl -H "Authorization: Bearer API_KEY" http://ADDRESS:10100/inference/v1/models
+```
+
+在 Windows PowerShell 里用 `curl.exe` 代替 `curl`。能列出模型就说明连接可用。
+
+## 自定义主机名
+
+Magnitude 接受发给它的 IP 地址、`localhost`、`host.docker.internal`、以及以 `.ts.net` 结尾的 Tailscale MagicDNS 名称的请求。要经另一个名字（如反向代理或局域网主机名）到达它，把该名字列进[配置文件](../reference/configuration-file.mdx)的 `network.allowedHosts`。
+
+## 故障排查
+
+| 响应 | 含义 |
+| --- | --- |
+| Connection refused | 网络访问处于关闭状态、Magnitude 没有运行，或选定的地址不包含你所在的网络。 |
+| Connection timed out | 检查服务器是否可达、它的防火墙是否放行 TCP 端口 `10100`。 |
+| `401` | 请求没有带 API 密钥，或密钥变了。在 Settings 或服务器配置里检查密钥。 |
+| 登录时提示未设置密钥 | 网络访问没有设置 API 密钥。在服务器上于 Settings 里选 **Regenerate**，或设置 `network.apiKey`，然后重启 Magnitude。 |
+| 被要求重新登录 | 密钥被重新生成了，或这个浏览器 30 天未使用。 |
+| `421 Invalid Host header` | 请求用了一个 Magnitude 不接受的主机名。用 IP 地址，或把该名字加进 `network.allowedHosts`。 |

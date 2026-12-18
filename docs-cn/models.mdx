@@ -1,0 +1,56 @@
+---
+title: "模型"
+description: "从 Hugging Face 查找、下载与管理模型。"
+---
+
+> 译自 [docs/models.mdx](../docs/models.mdx)｜基线 commit `6b15ae63`（2026-12-14 随上游 main 重译）｜2026-12-13 译｜[索引与约定](INDEX.md)
+
+Magnitude 运行来自 Hugging Face 的模型：Magnitude 为你的机器推荐的模型、受支持模型家族的任何量化或微调版、以及你电脑上已有的 GGUF 文件。
+
+## 推荐
+
+Magnitude 实测模型在你机器上的运行表现，推荐在它上面跑得好的模型。第一次打开 Magnitude 时、以及在你下载模型之前，都能看到它们。用 **Only models from US developers** 收窄列表。
+
+打开一条推荐可以比较它的各个量化：每个都显示估计速度、大小、以及模型有多少放得进 GPU 显存、多少留在 RAM、多少要从你的 SSD 流式读取。**Best** 标出 Magnitude 选定的量化。更小的量化更快、需要的内存更少；更大的更接近原模型。速度是针对长 agent 对话的估计，不是你任务的基准。
+
+## 探索 Hugging Face
+
+在 **Models** 上点击 **Explore models**，然后搜索 Hugging Face 或粘贴一个模型链接。结果只包含构建在 Magnitude 能运行的家族之上的模型；放不进你机器的量化无法下载。**What runs in Magnitude** 列出受支持的模型家族；它们的任何量化或微调版也都能运行。
+
+打开一个结果选择量化与草稿器，然后点击 **Download**。对于受限（gated）模型，按提示登录 Hugging Face、在 Hugging Face 上接受该模型条款，然后再试。
+
+## 你电脑上已有的模型
+
+Magnitude 能找到你用其他应用下载的 GGUF 模型，如 LM Studio、Ollama、llama.cpp 或 Hugging Face 缓存里的，并就地运行、不做复制。要选它搜索哪些文件夹，打开 **Settings → Storage → Model locations**。Magnitude 运行不了的文件列在 **Doesn't run in Magnitude yet** 之下。
+
+## 你的模型
+
+**Models** 列出你电脑上的每个模型及其下载进度或状态。
+
+- **Load** 把模型载入内存，**Stop** 卸载它但不删除。agent 的请求也会加载它要的那个模型。一小时没有请求、或系统内存不足时，Magnitude 会卸载一个模型。在 **Settings → General → Unload idle models** 下更改这一点（包括 **Never**），或在[配置文件](reference/configuration-file.mdx)中设置 `modelIdleTimeoutMinutes`（`1`–`65535`，或 `null`）。
+- **⋯ → Explore other quants** 显示这个模型的其他量化。
+- **⋯ → Delete…** 删除已下载的模型。对于在别的应用文件夹里发现的模型，**Hide** 把它从列表里移除但不删除文件。
+
+打开一个模型可以看到它跑在哪里、它的来源、存放位置、它的草稿器、以及它的开发者与许可。模型的许可与 Magnitude 的分开。
+
+已下载的模型保存在 `~/.magnitude/models`，Windows 上是 `%USERPROFILE%\.magnitude\models`。要用别的文件夹，在 **Settings → Storage → Model storage** 下选择它；Magnitude 会显示搬移现有模型的命令。
+
+## 草稿器
+
+Magnitude 用投机解码加速生成：一个小的草稿器模型提前起草 token，主模型来检查。推荐的模型自带草稿器。其他模型由 Magnitude 自动选择；要更改，打开该模型点击 **Change…**，或选 **None**。
+
+## 从终端
+
+```sh
+magnitude models recommend
+magnitude models search "QUERY"
+magnitude models pull "MODEL_ID"
+magnitude models list
+magnitude models load "MODEL_ID"
+```
+
+`pull` 接受推荐模型的 ID、Hugging Face 的 `owner/repo`（可带可选的 `:QUANT`）或一个链接。全部命令见 [CLI 参考](reference.mdx)。
+
+## 更改你 agent 的模型
+
+在你的 agent 的模型选择器里选一个已下载的模型。如果列表里没有，用 **Connections** 里的 **Refresh connection** 或 `magnitude connections sync` 刷新 agent，然后按它的[集成指南](integrations/overview.mdx)所述重载或重启。

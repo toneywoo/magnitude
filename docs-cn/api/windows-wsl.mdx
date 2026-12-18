@@ -1,0 +1,48 @@
+---
+title: "Windows 与 WSL"
+description: "在 Windows 上从 WSL 内的 agent 使用 Magnitude。"
+---
+
+> 译自 [docs/api/windows-wsl.mdx](../../docs/api/windows-wsl.mdx)｜基线 commit `6e51686`｜2026-12-13 译｜[索引与约定](../INDEX.md)
+
+Magnitude 能在 Windows 上运行。装在 WSL 发行版里的 agent 运行在一个独立的 Linux 环境里、有它自己的网络，所以 WSL 内的 `127.0.0.1` 指的是发行版，不是 Windows。**Connections** 无法检测或配置 WSL 内的 agent；按该 agent 页面上 **Configuration** 所示手动配置；见[网络访问](network-access.mdx#配置应用或-agent)。
+
+## 镜像网络
+
+在 Windows 11 22H2 及更高版本上，WSL 可以镜像 Windows 的网络。用镜像网络时，`http://127.0.0.1:10100` 在 WSL 内的表现与在 Windows 上完全一样，不需要 Magnitude 的网络访问设置。
+
+在 **WSL Settings → Networking → Networking mode → Mirrored** 启用它，或添加到 `%USERPROFILE%\.wslconfig`：
+
+```ini
+[wsl2]
+networkingMode=mirrored
+```
+
+然后在 PowerShell 里运行 `wsl --shutdown`，再启动发行版。
+
+在 WSL 内，用 `http://127.0.0.1:10100/inference/v1` 作为基础 URL。不需要 API 密钥。
+
+## NAT 网络
+
+在默认的 NAT 模式下，WSL 经主机地址访问 Windows。
+
+1. 在 Magnitude 里打开 **Settings → Network → Network access**，打开它并复制 API 密钥。保持选中 **All interfaces**。重启 Magnitude。
+2. 在 WSL 内找到 Windows 主机地址：
+
+   ```sh
+   ip route show default | awk '{print $3}'
+   ```
+
+3. 用 `http://HOST_ADDRESS:10100/inference/v1` 作为基础 URL、API 密钥作为密钥。
+
+如果连接被拒绝，用管理员 PowerShell 通过 Hyper-V 防火墙放行的入站连接：
+
+```powershell
+New-NetFirewallHyperVRule -Name "Magnitude" -DisplayName "Magnitude" -Direction Inbound -VMCreatorId '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -Protocol TCP -LocalPorts 10100
+```
+
+WSL 重启时主机地址可能变化。镜像网络可以避免这个问题。
+
+## WSL 内的 CLI
+
+WSL 能运行 Windows 程序，所以 `magnitude.exe` 在 WSL shell 里就能用。它控制的是 Windows 上的安装、编辑的是 Windows 的配置文件，而不是发行版内的文件。

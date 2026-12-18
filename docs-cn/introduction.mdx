@@ -1,0 +1,29 @@
+---
+title: 简介
+description: "在你已有的硬件上运行强大的开源模型"
+---
+
+> 译自 [docs/introduction.mdx](../docs/introduction.mdx)｜基线 commit `6e51686`｜2026-12-13 译｜[索引与约定](INDEX.md)
+
+Magnitude 是一个开源推理引擎，把模型铺展在你的 GPU、内存与 SSD 上，让它们能在普通的 Mac 和 PC 上运行。它支持 Apple Silicon、NVIDIA、AMD、Intel，或只用 CPU。一键接入你已在用的 agent（Pi、OpenCode、Hermes、Codex 等）。
+
+<video
+  controls
+  playsInline
+  preload="metadata"
+  poster="https://magnitude.dev/videos/demo9-29-poster.jpg"
+  aria-label="Magnitude demo: run local models on your machine"
+  style={{ width: "100%", borderRadius: "12px" }}
+>
+  <source src="https://magnitude.dev/videos/demo9-29.mp4" type="video/mp4" />
+  <a href="https://magnitude.dev/videos/demo9-29.mp4">观看 Magnitude 演示</a>
+</video>
+
+## 为什么选 Magnitude？
+
+- **用足整台机器：** 专家从 RAM 与 SSD 流式读入，而不只是待在 GPU 里
+- **为你的芯片调优：** 在你的确切硬件上按模型编译并优化内核
+- **开箱即用：** 为你的机器自动配置，不用 flag、不用手动调优
+- **为并发 agent 而生：** 弹性 KV 内存与共享前缀缓存
+- **与你的 agent 配合：** 一键接入 Pi、OpenCode、Hermes、Codex 等
+- **免费、私密、开源：** 没有 token 费用，什么都不离开你的机器，Apache 2.0

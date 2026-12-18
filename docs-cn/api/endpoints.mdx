@@ -1,0 +1,56 @@
+---
+title: "端点"
+description: "OpenAI 兼容与 Anthropic 兼容路由及示例。"
+---
+
+> 译自 [docs/api/endpoints.mdx](../../docs/api/endpoints.mdx)｜基线 commit `6e51686`｜2026-12-13 译｜[索引与约定](../INDEX.md)
+
+所有路径相对于 `http://127.0.0.1:10100`。从其他设备访问时，用服务器的网络地址与 API 密钥；见[网络访问](network-access.mdx)。
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| `GET` | `/health` | 服务就绪时返回 `200`。 |
+| `GET` | `/inference/v1/models` | 列出可用于推理的模型。 |
+| `POST` | `/inference/v1/chat/completions` | OpenAI Chat Completions，JSON 或流式。 |
+| `POST` | `/inference/v1/responses` | OpenAI Responses，JSON 或流式。 |
+| `POST` | `/inference/anthropic/v1/messages` | Anthropic Messages。`max_tokens` 为必填。 |
+| `POST` | `/inference/anthropic/v1/messages/count_tokens` | 为一个 Anthropic 格式的请求计算输入 token 数。 |
+
+支持的输入与特性取决于模型。你的应用保存对话历史，并执行模型请求的任何工具。
+
+## Chat 补全
+
+把 `MODEL_ID` 换成模型端点里的一个 ID：
+
+```sh
+curl http://127.0.0.1:10100/inference/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "MODEL_ID",
+    "messages": [{"role": "user", "content": "Explain prompt caching in one paragraph."}],
+    "max_tokens": 256
+  }'
+```
+
+生成的文本在 `choices[0].message.content` 里。
+
+## 流式
+
+在请求体里加 `"stream": true`。响应以 server-sent events 到达。用 curl 时加 `-N`，让事件随到随打印。
+
+## Anthropic Messages
+
+```sh
+curl http://127.0.0.1:10100/inference/anthropic/v1/messages \
+  -H 'Content-Type: application/json' \
+  -H 'anthropic-version: 2023-06-01' \
+  -d '{
+    "model": "MODEL_ID",
+    "max_tokens": 256,
+    "messages": [{"role": "user", "content": "Explain prompt caching in one paragraph."}]
+  }'
+```
+
+生成的文本在 `content[0].text` 里。
+
+这些示例用 macOS 与 Linux 的引号写法。在 Windows 上，用 `curl.exe` 并配合适合你 shell 的引号写法，或者从你的应用发送同样的 JSON。

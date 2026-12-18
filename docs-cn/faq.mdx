@@ -1,0 +1,54 @@
+---
+title: "FAQ"
+description: "关于运行 Magnitude 的常见问题。"
+---
+
+> 译自 [docs/faq.mdx](../docs/faq.mdx)｜基线 commit `6b15ae63`（2026-12-14 随上游 main 重译）｜2026-12-13 译｜[索引与约定](INDEX.md)
+
+## Magnitude 是什么？
+
+一个开源推理引擎，把模型铺展在你的 GPU、内存与 SSD 上，并为你的确切硬件优化每个模型。它以桌面应用、无头 CLI 与 Docker 镜像发布，并接入你已在用的 agent。
+
+## 它怎么运行比我内存还大的模型？
+
+如今的大开源模型多为超稀疏 MoE：它们被拆成数百个小部件、称作专家，每个 token 只激活约 5%。Magnitude 把模型分层铺开（GPU 显存放共享层与最常用的专家，系统内存放下一层的常用专家，你的 NVMe SSD 放其余的）。每生成一个 token，Magnitude 都会预测即将用到的专家，赶在 GPU 需要之前把它们从 SSD 到 RAM 再到 VRAM 预取上来。
+
+## 它为什么比其他本地引擎快？
+
+其他引擎发布的是千篇一律的内核，因为为每块芯片手工调每个模型会没完没了。Magnitude 在你下载模型时就按你的实际芯片自动调优内核，给每个模型配上它最好的投机解码草稿器，并提前预测、预取要从 RAM 与 SSD 流式读入的专家。[查看完整基准。](https://magnitude.dev/benchmarks)
+
+## 流式读取会磨损我的 SSD 或拖慢我的电脑吗？
+
+不会。从 SSD 流式读取模型权重严格只读，所以零闪存磨损。Magnitude 还使用无缓存直接读而不是系统磁盘交换，并在会话闲置时动态收缩 KV 内存，让你的电脑保持响应流畅。
+
+## 我需要什么硬件？
+
+任何 Apple Silicon、NVIDIA、AMD 或 Intel GPU，或者只有 CPU。没有固定的最低要求。小机器跑小模型，内存越多就能跑越大的模型。
+
+## 它支持哪些操作系统？
+
+macOS、Linux 与 Windows。
+
+## 它支持哪些模型？
+
+构建在 Magnitude 支持的家族之上的模型，包括它们在 Hugging Face 上的任何量化或微调版。在应用里，**Models → Explore models → What runs in Magnitude** 列出这些家族；在终端里运行 `magnitude models families`。我们为最受欢迎的开放权重家族编写优化内核，我们胜过通用型引擎靠的就是这个。
+
+## 哪些 agent 能与它配合？
+
+一键接入 Pi、OpenCode、Hermes、OpenClaw、Codex、Claude Code、Oh My Pi 与 Cline。其余的任何 agent 都可以通过 OpenAI 兼容 API 接入。
+
+## 它私密吗？
+
+是的。提示词、文件与模型都留在你的机器上。模型下载之后不需要互联网。
+
+## 我能从另一台电脑、一个容器或 WSL 使用 Magnitude 吗？
+
+能。启用 **Network access** 即可直连，使用服务器地址与 API 密钥。SSH 隧道与镜像方式的 WSL 网络不用启用它也能用本地端点。用 API 密钥登录后，另一台设备上的浏览器就能使用完整应用。见[网络访问](api/network-access.mdx)与 [Windows 与 WSL](api/windows-wsl.mdx)。
+
+## 我能把模型放在另一块盘上吗？
+
+能。在 **Settings → Storage → Model storage** 下选择另一个文件夹，然后退出 Magnitude、用它显示的命令搬移现有模型。
+
+## 为什么第一次响应慢、后面快？
+
+模型按需加载，一小时没有请求（在 **Settings → General** 下更改 **Unload idle models**，或在[配置文件](reference/configuration-file.mdx)中设置 `modelIdleTimeoutMinutes`——包括表示 **Never** 的 `null`）、或系统内存不足时被卸载，所以其后的第一个请求包含加载模型。后面的轮次复用缓存的上下文，且模型用投机解码。在 **Models** 上点击 **Load** 可以提前加载模型。

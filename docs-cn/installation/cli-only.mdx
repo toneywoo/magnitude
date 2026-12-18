@@ -1,0 +1,240 @@
+---
+title: "仅 CLI"
+description: "不装桌面应用来安装 Magnitude。"
+---
+
+> 译自 [docs/installation/cli-only.mdx](../../docs/installation/cli-only.mdx)｜基线 commit `6e51686`｜2026-12-13 译｜[索引与约定](../INDEX.md)
+
+## 安装
+
+<Tabs>
+<Tab title="macOS / Linux">
+```sh
+curl -fsSL https://magnitude.dev/install.sh | sh
+```
+</Tab>
+<Tab title="Windows PowerShell">
+```powershell
+irm https://magnitude.dev/install.ps1 | iex
+```
+</Tab>
+</Tabs>
+
+它会安装到你的主文件夹（`~/.magnitude/cli`，Windows 上为 `%USERPROFILE%\.magnitude\cli`），不需要 `sudo` 或管理员权限。打开新终端或 SSH 会话来使用 `magnitude`。
+
+要改为在容器里运行 Magnitude，见 [Docker](docker.mdx)。
+
+## 运行服务
+
+```sh
+magnitude serve
+```
+
+它会一直服务，直到你按 Ctrl+C。在另一个终端里用 `magnitude status` 查看它。
+
+## 打开应用
+
+没有桌面应用时，你仍然可以在浏览器里使用 Magnitude 的应用。`serve` 运行时，执行 `magnitude app open`，或在同一台机器上打开 [http://127.0.0.1:10100](http://127.0.0.1:10100)。要从另一台电脑打开它，见[服务其他电脑](#服务其他电脑)。
+
+## 服务其他电脑
+
+按[网络访问](../api/network-access.mdx#配置文件)所述带密钥开启网络访问，并用基础 URL `http://SERVER_IP:10100/inference/v1` 与该密钥[接入你的 agent](../api/network-access.mdx#配置应用或-agent)。网络访问只暴露推理 API；要从另一台电脑打开 Magnitude 浏览器应用，使用 [SSH 隧道](../api/network-access.mdx#ssh-隧道)。
+
+如果机器开着防火墙，放行入站 TCP 端口 `10100`：例如 `sudo ufw allow 10100/tcp`，或 `sudo firewall-cmd --permanent --add-port=10100/tcp && sudo firewall-cmd --reload`。在 Windows 上，用管理员 PowerShell：
+
+```powershell
+New-NetFirewallRule -DisplayName "Magnitude" -Direction Inbound -Protocol TCP -LocalPort 10100 -Action Allow -Profile Private
+```
+
+这放行的是 Windows 视为私有的网络上的连接。如果服务器的网络被设为 Public，在 Settings 里把它的配置文件改为 Private；或者只在你信任那个网络时才用 `-Profile Private,Public`。
+
+## 让它在后台运行
+
+要在你断开连接与重启之后继续服务，把 `magnitude serve` 注册到系统的服务管理器。下面每份定义都会在开机时、没有人登录时启动它，并且以你的身份、用你的 `~/.magnitude` 运行。它运行的是 `magnitude` 命令，而不是 `~/.magnitude/cli` 里带版本号的路径，所以更新之后仍然有效。每台机器只设置一种。
+
+<Tabs>
+<Tab title="macOS">
+一个 LaunchDaemon 以你的身份运行 `serve`。用你自己的身份运行这些命令，不要在 root shell 里：
+
+```sh
+mkdir -p ~/.magnitude/logs
+sudo tee /Library/LaunchDaemons/dev.magnitude.serve.plist > /dev/null <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.magnitude.serve</string>
+  <key>ProgramArguments</key>
+  <array><string>$HOME/.magnitude/bin/magnitude</string><string>serve</string></array>
+  <key>UserName</key><string>$(id -un)</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key><string>$HOME</string>
+    <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>WorkingDirectory</key><string>$HOME</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardOutPath</key><string>$HOME/.magnitude/logs/serve.log</string>
+  <key>StandardErrorPath</key><string>$HOME/.magnitude/logs/serve.log</string>
+</dict>
+</plist>
+EOF
+sudo chown root:wheel /Library/LaunchDaemons/dev.magnitude.serve.plist
+sudo chmod 644 /Library/LaunchDaemons/dev.magnitude.serve.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/dev.magnitude.serve.plist
+```
+
+开着 FileVault 时，重启后在有人解锁磁盘之前什么都不会启动。
+
+日志：`~/.magnitude/logs/serve.log` 与 `~/.magnitude/logs/service.log`
+
+要停止并移除它：
+
+```sh
+sudo launchctl bootout system/dev.magnitude.serve
+sudo rm /Library/LaunchDaemons/dev.magnitude.serve.plist
+```
+</Tab>
+<Tab title="Linux">
+一个 systemd 用户单元以你的身份运行 `serve`，linger 让它在开机时启动、并在你没有登录时保持运行：
+
+```sh
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/magnitude.service <<'EOF'
+[Unit]
+Description=Magnitude
+
+[Service]
+ExecStart=%h/.magnitude/bin/magnitude serve
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+EOF
+sudo loginctl enable-linger $USER
+systemctl --user daemon-reload && systemctl --user enable --now magnitude
+```
+
+日志：`journalctl --user -u magnitude`
+
+要停止并移除它：
+
+```sh
+systemctl --user disable --now magnitude
+rm ~/.config/systemd/user/magnitude.service
+systemctl --user daemon-reload
+```
+
+如果你只为这个开了 linger，用 `sudo loginctl disable-linger $USER` 关掉它。
+</Tab>
+<Tab title="Windows">
+一个计划任务以安装 Magnitude 的账户运行 `serve`。用管理员 PowerShell，把 `$account` 与 `$userProfile` 设为那个账户及其配置文件文件夹：
+
+```powershell
+$account = "$env:COMPUTERNAME\alice"
+$userProfile = "C:\Users\alice"
+# A task that runs before sign-in logs on as a batch job; Performance Log Users holds that right by default.
+Add-LocalGroupMember -Group "Performance Log Users" -Member $account -ErrorAction SilentlyContinue
+$action = New-ScheduledTaskAction -Execute "$userProfile\AppData\Local\Programs\Magnitude CLI\magnitude.exe" -Argument "serve"
+$trigger = New-ScheduledTaskTrigger -AtStartup
+# Checks every minute and starts serve again if it has exited; a running serve is left alone.
+$restart = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1)
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+$password = (Get-Credential $account).GetNetworkCredential().Password
+Register-ScheduledTask -TaskName "Magnitude" -Action $action -Trigger $trigger, $restart -Settings $settings -User $account -Password $password -RunLevel Limited
+Start-ScheduledTask -TaskName "Magnitude"
+```
+
+Windows 只在提供账户密码时才在没有人登录时运行任务，所以任务会保存它（在提示框里输入，绝不出现在命令行上）。密码更改后要重新注册任务。
+
+日志：`%USERPROFILE%\.magnitude\logs\service.log`
+
+要停止并移除它，用管理员 PowerShell：
+
+```powershell
+Stop-ScheduledTask -TaskName "Magnitude"
+Unregister-ScheduledTask -TaskName "Magnitude" -Confirm:$false
+```
+</Tab>
+</Tabs>
+
+## 更新
+
+`magnitude serve` 运行时，它会检查更新、下载更新，并在没有推理请求运行时安装，然后就地重启。客户端在短暂停顿后重连，后台服务在整个更新过程中保持运行。如果新版本失败，它会被扣住，当前版本继续服务。
+
+要关掉自动下载、同时继续跟踪发布渠道，在 `~/.magnitude/config.json` 里设 `"autoDownloadUpdates": false`。`serve` 随后会打印有可用更新，用 `magnitude update install` 安装它。
+
+### 固定特定版本
+
+从一开始就安装并固定某个特定版本（仅 CLI 与 `--desktop` / `-Desktop` 都适用）：
+
+<Tabs>
+<Tab title="macOS / Linux">
+```sh
+curl -fsSL https://magnitude.dev/install.sh | sh -s -- --version 0.3.16
+```
+</Tab>
+<Tab title="Windows PowerShell">
+```powershell
+& ([scriptblock]::Create((irm https://magnitude.dev/install.ps1))) -Version 0.3.16
+```
+</Tab>
+</Tabs>
+
+安装后你也可以用 CLI、**Settings → About** 或 `~/.magnitude/config.json` 里的 `"pinnedVersion"` 管理固定：
+
+```sh
+magnitude update install 0.3.16   # switch to 0.3.16 (upgrade or downgrade) and pin it
+magnitude update pin              # pin the currently installed version
+magnitude update unpin            # resume normal channel updates
+```
+
+固定期间，自动下载、无人值守重启与更新提示都会暂停。不带 `--version`（`-Version`）重跑安装器会安装最新发布版并清除固定。在一个 minor 系列内回退补丁版本对 `~/.magnitude` 是安全的；要在可复现的评测中并排运行相差很远的版本，用固定版本的 [Docker](docker.mdx) 镜像、各自独立的 `/data` 卷与共享的只读模型挂载。
+
+## 同一台机器上的桌面应用
+
+桌面应用永远优先。它开着时它就是服务方，`magnitude serve`（无论手动还是作为后台服务）会等待并打印另一个 Magnitude 应用正在服务。你退出应用后，`serve` 自行恢复。
+
+安装桌面应用——从 [Download](https://magnitude.dev/download) 或用 `--desktop`（Windows 上 `-Desktop`）——会替换仅 CLI 的安装。你的模型与设置保留。后台服务在每个操作系统上都继续有效，因为它运行的是 `magnitude` 命令，而它会变成应用的 CLI。在 Linux 上，应用被打开过一次之后，`~/.magnitude/bin/magnitude` 就指向软件包的 `/usr/bin/magnitude`。
+
+## 卸载
+
+1. 用[让它在后台运行](#让它在后台运行)下的命令停止并移除后台服务（如果你设置过的话）。
+2. 删除 CLI：
+
+<Tabs>
+<Tab title="macOS / Linux">
+```sh
+rm -rf ~/.magnitude/cli ~/.magnitude/bin/magnitude && rmdir ~/.magnitude/bin 2>/dev/null
+for f in "${ZDOTDIR:-$HOME}/.zprofile" "${ZDOTDIR:-$HOME}/.zshrc" ~/.bash_profile ~/.bash_login ~/.profile ~/.bashrc "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"; do
+  if [ -f "$f" ]; then sed -i.bak '/# >>> Magnitude CLI PATH >>>/,/# <<< Magnitude CLI PATH <<</d' "$f"; fi
+done
+```
+
+该循环移除安装器加进你 shell 启动文件的 PATH 段，并为它改过的每个文件保留一份 `.bak` 副本。
+</Tab>
+<Tab title="Windows PowerShell">
+```powershell
+$dir = "$env:LOCALAPPDATA\Programs\Magnitude CLI"
+Remove-Item -Recurse -Force $dir, "$env:USERPROFILE\.magnitude\cli"
+# Edit the registry value directly so it keeps its type and unexpanded entries such as %USERPROFILE%.
+$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+$kind = $key.GetValueKind("Path")
+$path = $key.GetValue("Path", "", "DoNotExpandEnvironmentNames") -split ";" |
+  Where-Object { $_ -and [Environment]::ExpandEnvironmentVariables($_).TrimEnd("\") -ne $dir }
+$key.SetValue("Path", ($path -join ";"), $kind)
+$key.Close()
+```
+</Tab>
+</Tabs>
+
+你的模型、设置与密钥留在 `~/.magnitude`（Windows 上 `%USERPROFILE%\.magnitude`）。不想要的话，把那个文件夹也删掉。
+
+## 早期版本搭建的服务器
+
+- **Linux：** 早期版本装成系统服务的服务器在自我更新后继续工作，地址、端口与密钥不变。它作为 `magnitude` 账户下的 `magnitude.service` 运行，数据与配置在 `/var/lib/magnitude/.magnitude/`。日志：`journalctl -u magnitude`。
+- **macOS：** 早期版本搭建的服务器作为 `dev.magnitude.server` LaunchDaemon 运行并继续有效。要移除它：`sudo launchctl bootout system/dev.magnitude.server && sudo rm /Library/LaunchDaemons/dev.magnitude.server.plist`。
+- **Windows：** 用 NSSM 包装的 `magnitude serve` 服务继续有效。

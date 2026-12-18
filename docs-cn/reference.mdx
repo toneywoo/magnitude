@@ -1,0 +1,109 @@
+---
+title: "CLI 参考"
+description: "从你的终端运行 Magnitude、管理模型并安装更新。"
+---
+
+> 译自 [docs/reference.mdx](../docs/reference.mdx)｜基线 commit `7f57385b`（2026-12-15 随上游 main 重译）｜2026-12-13 译｜[索引与约定](INDEX.md)
+
+桌面应用自带 `magnitude` CLI，仅 CLI 安装则单独提供它、用于服务器与无头场景（见[仅 CLI](installation/cli-only.mdx)）。在新终端里运行：
+
+```sh
+magnitude --help
+```
+
+不带子命令运行 `magnitude` 会打印帮助。不需要 npm 安装。
+
+## 运行 Magnitude
+
+| 命令 | 用途 |
+| --- | --- |
+| `magnitude app open` | 显示桌面窗口；仅有 CLI 时在浏览器里打开应用。 |
+| `magnitude serve` | 在前台运行服务，不打开 Desktop。 |
+| `magnitude status` | 检查 Magnitude 是否在运行，查看服务与模型状态。 |
+
+模型、硬件与连接设置命令需要一个在运行的 Desktop 或 `magnitude serve`。
+用 Ctrl+C 停止前台服务器。Desktop 开着时它就是服务方，`serve` 会等到 Desktop 退出再恢复。
+同一用户账户下只能有一个 `serve` 在运行。要让 `serve` 在后台持续运行，见[仅 CLI](installation/cli-only.mdx#让它在后台运行)。
+
+登录时启动用 Desktop 设置里的 **Launch at login**，停止 Desktop 用 **Quit Magnitude**。
+
+## 查找与下载模型
+
+评估与下载在后台进行。用状态命令查看进度。
+
+| 命令 | 用途 |
+| --- | --- |
+| `hardware` | 查看探测到的硬件与内存。 |
+| `devices list` | 列出探测到的 GPU、它们的内存，以及 Magnitude 使用哪些。 |
+| `devices set <selection...>` | 按 `devices list` 里的编号使用特定的 GPU，或用 `auto` 让 Magnitude 选择。 |
+| `memory show` | 显示 RAM 与 VRAM 的限制及对应的物理容量。 |
+| `memory set` | 给 RAM/VRAM 设上限或保留（`--ram-max`、`--ram-reserve`、`--vram-max`、`--vram-reserve`），大小用 `44G` 或 `auto` 这样的形式。加 `--device` 指定一块 GPU。 |
+| `memory reset` | 把每项 RAM 与 VRAM 限制恢复为自动。 |
+| `models list` | 列出这台电脑上的模型及其量化、大小、速度、上下文、来源与状态、评估进度。`--all` 加上运行不了的与被隐藏的模型。 |
+| `models recommend` | 显示为这台电脑推荐的模型，各按为它选定的量化并附量化阶梯；默认上限 10 个。 |
+| `models search <query>` | 搜索 Hugging Face，附每个结果的基础模型及其推荐量化在这台机器上的运行方式。 |
+| `models show <model>` | 对一个模型 ID、Hugging Face 链接或 `owner/repo[:QUANT]`，显示每个量化的大小、速度、上下文与放置位置；对选定的量化，显示它的字节去向及各上下文深度下的速度。 |
+| `models pull <model>` | 按 ID 下载或更新模型，或按链接、`owner/repo[:QUANT]` 从 Hugging Face 添加。 |
+| `models cancel <model-id>` | 取消下载或模型更新。 |
+| `models load <model-id>` | 把已下载的模型载入内存。 |
+| `models stop [model-id]` | 停止一个模型、或活动的那个，不删除它。 |
+| `models rm <model-id>` | 移除 Magnitude 下载的模型；在别的应用文件夹里发现的模型则改为隐藏。 |
+| `models context <model-id> [context]` | 显示一个模型在这台电脑上能服务的上下文大小，或设定一个：`auto` 或 `48k` 这样的大小。 |
+| `models drafter <model-id> <drafter>` | 为非推荐模型添加、更改或关闭草稿器：`auto`、`none` 或一个草稿器引用。 |
+| `models hide <model-id>` / `models unhide <model-id>` | 隐藏或重新显示在别的应用文件夹里发现的模型；它的文件不受影响。 |
+| `models folders list` | 列出 Magnitude 查找 GGUF 文件的位置。`add <path>` 与 `remove <path>` 管理你的文件夹；`enable` 与 `disable` 开关自动位置（`huggingface-cache`、`lm-studio`、`llama-cpp`、`ollama`）。 |
+| `models families` | 列出 Magnitude 能运行的模型家族。 |
+
+每条命令前缀 `magnitude`。`models recommend` 用 `--country US` 只推荐来自某一国家开发者的模型，`--limit` 少显示一些。`models search` 接受 `--limit` 与翻下一页的 `--more`。`models pull` 接受 `--drafter` 选择草稿器、`--context` 选择上下文大小、`--force` 下载需要比这台电脑更多内存的量化。所有硬件、设备、内存与模型命令都接受 `--json` 输出机器可读格式。
+
+## Hugging Face
+
+| 命令 | 用途 |
+| --- | --- |
+| `magnitude hf login` | 用你在任一设备上输入的代码登录，用于受限模型、私有仓库与更高下载限额。SSH 下也可用。 |
+| `magnitude hf status` | 显示 Magnitude 登录的是哪个 Hugging Face 账户。 |
+| `magnitude hf logout` | 登出并移除保存的登录。 |
+
+## 连接
+
+| 命令 | 用途 |
+| --- | --- |
+| `magnitude connections list` | 查看已安装的 agent 与连接状态。 |
+| `magnitude connections connect <harness>` | 为你在这台电脑上配置一个 agent。 |
+| `magnitude connections sync [harness]` | 刷新一个或所有已配置集成。 |
+| `magnitude connections remove <harness>` | 断开一个 agent。 |
+
+`connections connect` 接受 `--set-model <model-id>` 选择模型、`--install-skill` 安装或刷新它的 Magnitude skill。从应用的 **Connections** 连接时总会安装 skill。
+
+Harness ID：`pi`、`opencode`、`hermes`、`openclaw`、`codex`、`claude-code`、`oh-my-pi` 与 `cline`. 各 agent 的具体说明见[集成](integrations/overview.mdx)。
+
+## 更新
+
+| 命令 | 用途 |
+| --- | --- |
+| `magnitude update` | 检查、下载并安装最新的 Magnitude 发布版（若在运行会停止推理并重启 Desktop）。 |
+| `magnitude update <version>` | 切换并固定到某个特定版本。 |
+| `magnitude update check` | 只检查是否有更新的 Magnitude 发布版，不安装。 |
+| `magnitude update status` | 不启动应用读取更新状态。 |
+| `magnitude update download` | 下载可用的更新，暂不安装。 |
+| `magnitude update discard` | 移除保留的更新下载。 |
+| `magnitude update pin [version]` | 固定当前（或指定）版本以暂停自动更新。 |
+| `magnitude update unpin` | 解除固定，恢复正常渠道更新。 |
+
+这些命令一起更新 Desktop 及其 CLI，或更新仅 CLI 安装。检查、下载、查看或丢弃更新都不会打开 Desktop。
+
+仅 CLI 安装在 `magnitude serve` 运行期间自我更新：它下载更新、等到没有推理请求在运行时，就地安装并重启。`autoDownloadUpdates` 设为 `false` 时，运行 `magnitude update` 来安装。失败的尝试需要显式运行 `magnitude update` 重试。Linux 上的 Desktop 安装可能需要管理员授权。
+
+## Shell 补全
+
+| 命令 | 用途 |
+| --- | --- |
+| `magnitude completion <bash\|zsh\|fish\|powershell>` | 为 bash、zsh、fish 或 PowerShell 生成 shell 补全脚本。 |
+
+## 帮助
+
+任何命令后加 `--help` 查看它的选项。`magnitude --version` 打印已安装的 CLI 版本。`magnitude docs` 列出 CLI 附带的文档，`magnitude docs cli` 打印它的命令指南。
+
+## 配置
+
+设置保存在 `~/.magnitude/config.json`。见[配置文件](reference/configuration-file.mdx)。

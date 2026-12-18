@@ -1,0 +1,50 @@
+---
+title: "概览"
+description: "在你的 agent 里使用 Magnitude 模型。"
+---
+
+> 译自 [docs/integrations/overview.mdx](../../docs/integrations/overview.mdx)｜基线 commit `6e51686`｜2026-12-13 译｜[索引与约定](../INDEX.md)
+
+在 Magnitude 里下载一个模型，然后打开 **Connections** 来配置你的 agent。Magnitude 支持 Pi、OpenCode、Hermes、OpenClaw、Codex、Claude Code、Oh My Pi 与 Cline。
+
+对于未列出的应用与 agent，见[其他 agent](other-agents.mdx)。对于在 WSL 里、容器里或另一台电脑上的 agent，见[网络访问](../api/network-access.mdx)。
+
+## 连接一个 agent
+
+1. 用 agent 官方的说明安装它。
+2. 在 **Connections** 里找到它并点击 **Connect**。
+3. 在已连接的卡片上选择一个已下载的模型。
+4. 点击显示的命令以复制，然后从你的项目文件夹把它粘贴进你的终端。在 Windows 上用 PowerShell。
+
+从终端，`magnitude connections connect HARNESS` 连接一个 agent，用 `--set-model MODEL_ID` 选择它的模型。在浏览器里，例如用[仅 CLI](../installation/cli-only.mdx)时，**Connections** 显示 **Copy setup prompt** 而不是 **Connect**：把它粘贴进你的 agent，它就会自行配置。
+
+连接会配置 agent，但不会启动它。复制的命令以你选择的模型启动 agent。OpenClaw 在它 TUI 里用单独的 `/model` 命令；它的卡片显示这两条命令。使用 Magnitude 的本地模型期间让 Magnitude 保持运行。
+
+## 连接状态
+
+| 状态 | 该做什么 |
+| --- | --- |
+| Not installed | 跟随安装链接，安装 agent，然后回到 Connections。 |
+| Not connected | 点击 Connect。 |
+| Connected | 选择一个模型，复制命令，并在你的终端里运行它。 |
+| Connection needs repair | 点击 Repair connection，然后重载 agent。 |
+| Status unavailable | 再试之前先检查报告的问题，例如配置文件不可访问。 |
+
+Connected 意味着配置存在且有效。它不意味着当前有模型已加载，或推理请求已成功。
+
+## 刷新或断开连接
+
+用 **Refresh connection** 图标刷新已连接 agent 的 Magnitude 配置。用 **Disconnect** 移除 Magnitude 连接。如果 agent 仍加载着旧设置，重启它。
+
+已连接的卡片列出它的配置文件。优先用应用里的动作，而不是删除 agent 的配置：那些文件也可能包含无关的设置。
+
+## 选择你的 agent
+
+- [Pi](pi.mdx)
+- [OpenCode](opencode.mdx)
+- [Hermes](hermes.mdx)
+- [OpenClaw](openclaw.mdx)
+- [Codex](codex.mdx)
+- [Claude Code](claude-code.mdx)
+- [Oh My Pi](oh-my-pi.mdx)
+- [Cline](cline.mdx)

@@ -1,0 +1,57 @@
+---
+title: "Codex"
+description: "把 Codex 连接到你已下载的 Magnitude 模型。"
+---
+
+> 译自 [docs/integrations/codex.mdx](../../docs/integrations/codex.mdx)｜基线 commit `6e51686`｜2026-12-13 译｜[索引与约定](../INDEX.md)
+
+## 连接
+
+1. 如有需要，先[安装 Codex](https://developers.openai.com/codex/cli)。
+2. 在 Magnitude 里下载一个兼容的模型。
+3. 打开 **Connections → Codex**，点击 **Connect**。
+4. 在已连接的卡片上选择一个已下载的模型，然后点击那条命令以复制它。
+5. 在你的项目文件夹里把它粘贴进你的终端。在 Windows 上用 PowerShell。
+
+从终端，`magnitude connections connect codex` 效果相同。在浏览器里，例如用[仅 CLI](../installation/cli-only.mdx)时，**Connections** 显示 **Copy setup prompt** 而不是 **Connect**：把它粘贴进你的 agent。
+
+Magnitude 配置 Codex 的本地网关与模型目录。本地模型 ID 在 Codex 里使用 `magnitude-local/` 前缀。连接期间让 Magnitude 保持运行，包括你选择托管模型时：托管请求经网关转发给它们的提供商。要再次独立使用 Codex，先在 Magnitude 里断开连接并重启 Codex。
+
+## 运行 Codex
+
+在 Magnitude 里连接之后，用以下命令启动 Codex：
+
+```sh
+codex -c model_provider=magnitude --model magnitude-local/MODEL_ID
+```
+
+把 `MODEL_ID` 换成确切的模型 ID，例如 `gemma-4-e4b-it-qat:gguf:q4`，而不是它的显示名。**Connections** 里显示的命令已经包含你所选模型的正确 ID，所以你可以直接复制、无需编辑。让 Magnitude 保持运行；agent 请求时它会加载模型。
+
+## 配置
+
+**Connect** 会写 `~/.codex/config.toml` 与 `~/.codex/magnitude.models.json`，并移除早期版本留下的 `~/.codex/magnitude.config.toml`。位置覆盖：`CODEX_HOME`。
+
+### 在另一台电脑上
+
+1. 在 Magnitude 里打开 **Settings → Network → Network access**，然后重启 Magnitude。
+2. 在另一台电脑上，用浏览器打开 `http://ADDRESS:10100`，地址用 **Reachable at** 里的，并用 **API key** 登录。
+3. 在 **Connections** 里，点击 Codex 上的 **Copy setup prompt** 并把它发给你的 agent。
+
+### 自己编辑文件
+
+`ADDRESS` 用 **Reachable at** 里的地址，`API_KEY` 用 **API key**。
+
+`~/.codex/config.toml`：
+
+```toml
+model_provider = "magnitude"
+model = "magnitude-local/MODEL_ID"
+
+[model_providers.magnitude]
+name = "Magnitude"
+base_url = "http://ADDRESS:10100/inference/v1/proxies/codex"
+wire_api = "responses"
+env_key = "MAGNITUDE_API_KEY"
+```
+
+启动 Codex 之前用 API 密钥导出 `MAGNITUDE_API_KEY`。Codex 会警告找不到模型元数据，然后继续。从另一台设备只有本地模型可用。

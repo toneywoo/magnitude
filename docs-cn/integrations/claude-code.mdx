@@ -1,0 +1,59 @@
+---
+title: "Claude Code"
+description: "把 Claude Code 连接到你已下载的 Magnitude 模型。"
+---
+
+> 译自 [docs/integrations/claude-code.mdx](../../docs/integrations/claude-code.mdx)｜基线 commit `6e51686`｜2026-12-13 译｜[索引与约定](../INDEX.md)
+
+## 连接
+
+1. 如有需要，先[安装 Claude Code](https://code.claude.com/docs/en/overview)。
+2. 在 Magnitude 里下载一个兼容的模型。
+3. 打开 **Connections → Claude Code**，点击 **Connect**。
+4. 在已连接的卡片上选择一个已下载的模型，然后点击那条命令以复制它。
+5. 在你的项目文件夹里把它粘贴进你的终端。在 Windows 上用 PowerShell。
+
+从终端，`magnitude connections connect claude-code` 效果相同。在浏览器里，例如用[仅 CLI](../installation/cli-only.mdx)时，**Connections** 显示 **Copy setup prompt** 而不是 **Connect**：把它粘贴进你的 agent。
+
+Magnitude 配置 Claude Code 的网关。本地模型 ID 使用 `anthropic-local/` 前缀。连接期间让 Magnitude 保持运行，包括托管模型：托管请求仍经网关发给它们的提供商。要再次独立使用 Claude Code，先断开连接并重启它。
+
+如果 Claude Code 没有登录，**Connect** 还会添加一个占位凭据，Magnitude 就用你已加载的模型服务它对 Claude 模型的请求，包括内置 subagent 请求的那些。对 `anthropic-local/` 模型的请求用那个模型。没有加载模型时，对 Claude 模型的请求会一直失败，直到你加载一个。如果你之后登录了 Claude Code，再连接一次，让 Claude 模型使用你自己的登录。
+
+## 运行 Claude Code
+
+在 Magnitude 里连接之后，用以下命令启动 Claude Code：
+
+```sh
+claude --model anthropic-local/MODEL_ID
+```
+
+把 `MODEL_ID` 换成确切的模型 ID，例如 `gemma-4-e4b-it-qat:gguf:q4`，而不是它的显示名。**Connections** 里显示的命令已经包含你所选模型的正确 ID，所以你可以直接复制、无需编辑。让 Magnitude 保持运行；agent 请求时它会加载模型。
+
+## 配置
+
+**Connect** 会写 `~/.claude/settings.json`。位置覆盖：`CLAUDE_CONFIG_DIR`。
+
+### 在另一台电脑上
+
+1. 在 Magnitude 里打开 **Settings → Network → Network access**，然后重启 Magnitude。
+2. 在另一台电脑上，用浏览器打开 `http://ADDRESS:10100`，地址用 **Reachable at** 里的，并用 **API key** 登录。
+3. 在 **Connections** 里，点击 Claude Code 上的 **Copy setup prompt** 并把它发给你的 agent。
+
+### 自己编辑文件
+
+`ADDRESS` 用 **Reachable at** 里的地址，`API_KEY` 用 **API key**。
+
+`~/.claude/settings.json`：
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://ADDRESS:10100/inference/anthropic/proxies/claude-code",
+    "ANTHROPIC_AUTH_TOKEN": "API_KEY",
+    "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1"
+  },
+  "model": "anthropic-local/MODEL_ID"
+}
+```
+
+从另一台设备只有本地模型可用。

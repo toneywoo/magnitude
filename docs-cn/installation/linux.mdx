@@ -1,0 +1,73 @@
+---
+title: "Linux"
+description: "为你的发行版选择并安装 Linux 软件包。"
+---
+
+> 译自 [docs/installation/linux.mdx](../../docs/installation/linux.mdx)｜基线 commit `6e51686`｜2026-12-13 译｜[索引与约定](../INDEX.md)
+
+## 系统要求
+
+Magnitude 需要 **glibc 2.34 或更高版本**。Ubuntu 22.04、Debian 12 与 RHEL 9（及其再构建版）满足 glibc 要求。桌面窗口需要一个图形会话；`magnitude serve` 可以没有图形会话运行，包括通过 SSH。
+
+你的包管理器会安装所需的桌面库。GPU 推理还需要受支持的驱动；见[硬件](../hardware.mdx)。没有 Alpine/musl 软件包。
+
+## 下载安装程序
+
+访问[下载 Magnitude](https://magnitude.dev/download?os=linux#downloads)并选择：
+
+| 发行版家族 | 软件包 |
+| --- | --- |
+| Ubuntu / Debian | `.deb` |
+| Fedora / Red Hat | `.rpm` |
+| Arch Linux / Omarchy 及其他基于 Arch 的发行版 | `.pkg.tar.zst` |
+
+x86-64 处理器选 **Intel / AMD (x64)**，ARM64 处理器选 **ARM64**。Arch 软件包只有 x64。需要确认时运行 `uname -m`：`x86_64` 就是 x64；`aarch64` 就是 ARM64。
+
+用你发行版的软件安装器打开下载的软件包，或者从终端安装。把下面的文件名换成你下载的文件。
+
+<Tabs>
+<Tab title="Ubuntu / Debian">
+```sh
+sudo apt update
+sudo apt install ./magnitude-desktop.deb
+```
+</Tab>
+<Tab title="Fedora">
+```sh
+sudo dnf install ./magnitude-desktop.rpm
+```
+</Tab>
+<Tab title="Arch / Omarchy">
+```sh
+sudo pacman -U ./magnitude-desktop.pkg.tar.zst
+```
+</Tab>
+</Tabs>
+
+从你的应用菜单打开 **Magnitude**，跟随[快速上手](../get-started.mdx)。
+
+## 从终端安装
+
+要从终端安装桌面应用：
+
+```sh
+curl -fsSL https://magnitude.dev/install.sh | sh -s -- --desktop
+```
+
+脚本检测你的架构，为 `apt`、`dnf` 或 `pacman` 选择软件包，校验下载，并连同依赖一起安装。它需要 `curl` 与 `openssl`，并在需要时请求管理员授权。从你的应用菜单打开 **Magnitude**，跟随[快速上手](../get-started.mdx)。
+
+## 仅安装 CLI
+
+对于服务器，或任何不带桌面应用服务的机器：
+
+```sh
+curl -fsSL https://magnitude.dev/install.sh | sh
+```
+
+这只安装 CLI，装到 `~/.magnitude/cli`，`magnitude` 命令在 `~/.magnitude/bin`。它不需要 `sudo`、包管理器或图形会话，并在 `magnitude serve` 运行时自我更新。打开新 shell，然后运行 `magnitude serve`。要让它在后台运行，见[仅 CLI](cli-only.mdx#让它在后台运行)。
+
+## 更新与卸载
+
+应用更新使用你的系统包管理器。点击 **Restart to update** 安装已下载的更新；在你的桌面上它不需要密码就能安装，而通过 SSH 时会请求管理员认证。用 **Settings → About** 检查更新、固定当前版本或选择另一个发布版（存为 `~/.magnitude/config.json` 里的 `"pinnedVersion"`）。降级 Linux 桌面软件包需要终端里的管理员授权：停止 Magnitude 并运行 `magnitude update install <version>`，或运行 `curl -fsSL https://magnitude.dev/install.sh | sh -s -- --desktop --version <version>`。仅 CLI 的安装就地更新与切换版本；见[仅 CLI](cli-only.mdx#更新)。
+
+通过你发行版的软件管理器移除 Magnitude。下载的模型与设置存放在 `~/.magnitude`，与已安装的应用软件包分开。要移除仅 CLI 的安装，见[仅 CLI](cli-only.mdx#卸载)。

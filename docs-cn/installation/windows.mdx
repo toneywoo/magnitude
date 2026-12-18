@@ -1,0 +1,50 @@
+---
+title: "Windows"
+description: "在 Windows 上安装 Magnitude。"
+---
+
+> 译自 [docs/installation/windows.mdx](../../docs/installation/windows.mdx)｜基线 commit `19546701`（2026-12-13 随上游 main 重译）｜2026-12-13 译｜[索引与约定](../INDEX.md)
+
+## 系统要求
+
+- Windows 10 版本 1809 或更高，或 Windows 11。
+- x64 或 ARM64（Windows 11 on ARM）64 位系统（原生 Windows 版本）。
+- 供应用与下载模型使用的空闲磁盘空间。
+
+当前的 Windows 版本支持 CPU 推理，以及 Windows 上兼容的 NVIDIA CUDA 或 Vulkan GPU。见[硬件](../hardware.mdx)。
+
+## 下载安装程序
+
+1. 从[下载 Magnitude](https://magnitude.dev/download?os=windows#downloads)下载 Windows 安装程序。
+2. 运行 `.exe` 并完成安装。
+3. 打开 Magnitude，跟随[快速上手](../get-started.mdx)。
+
+安装器为你的用户账户安装到 `%LOCALAPPDATA%\Programs\Magnitude` 下。
+
+## 从 PowerShell 安装
+
+要从 PowerShell 安装桌面应用：
+
+```powershell
+& ([scriptblock]::Create((irm https://magnitude.dev/install.ps1))) -Desktop
+```
+
+脚本校验下载并静默运行 Windows 安装程序。它包含桌面应用与 CLI，并让 `magnitude` 在当前 PowerShell 会话里可用。要在其他已经开着的 shell 里使用它，打开新终端。
+
+## 仅安装 CLI
+
+对于不带桌面应用、服务其他电脑或应用的机器：
+
+```powershell
+irm https://magnitude.dev/install.ps1 | iex
+```
+
+这只安装 CLI，装到 `%USERPROFILE%\.magnitude\cli`，`magnitude` 命令在 `%LOCALAPPDATA%\Programs\Magnitude CLI`。它不需要管理员权限，并在 `magnitude serve` 运行时自我更新。运行 `magnitude serve` 来服务；要让它在后台运行，见[仅 CLI](cli-only.mdx#让它在后台运行)。之后安装桌面应用会替换仅 CLI 的安装。
+
+## 更新与卸载
+
+用 **Settings → About** 检查更新、切换或回退到特定版本，或固定当前发布版（存为 `%USERPROFILE%\.magnitude\config.json` 里的 `"pinnedVersion"`）。你也可以在安装时用 `-Desktop -Version <version>` 固定，或在 PowerShell 里用 `magnitude update install <version>`、`magnitude update pin` 与 `magnitude update unpin`。**Restart to update** 会在替换应用期间停止本地推理。
+
+通过 Windows **Settings → Apps** 卸载 Magnitude。要移除仅 CLI 的安装，见[仅 CLI](cli-only.mdx#卸载)。下载的模型与设置单独存放在 `%USERPROFILE%\.magnitude`；打算重装的话就保留它们。
+
+装在 WSL 里的 agent 需要少量配置；见 [Windows 与 WSL](../api/windows-wsl.mdx)。

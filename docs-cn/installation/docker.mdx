@@ -1,0 +1,355 @@
+---
+title: "Docker"
+description: "用官方镜像把 Magnitude 作为容器运行。"
+---
+
+> 译自 [docs/installation/docker.mdx](../../docs/installation/docker.mdx)｜基线 commit `6e51686`｜2026-12-13 译｜[索引与约定](../INDEX.md)
+
+官方镜像 `magnitudedev/magnitude` 把 Magnitude 作为服务器运行：`:10100/inference/v1` 与 `:10100/inference/anthropic` 上的 OpenAI 与 Anthropic 兼容 API、`:10100` 上的浏览器应用，以及通过 `docker exec` 使用的 `magnitude` CLI。它与[仅 CLI 安装](cli-only.mdx)相同，只是为在容器里运行一切的人打包。
+
+镜像可在 x64 与 ARM64 上运行；Docker 会选择合适的。一个镜像同时服务 CPU、NVIDIA CUDA 与 Vulkan GPU。
+
+## 运行它
+
+<Steps>
+<Step title="启动容器">
+选择适合你电脑的连接卡，运行它的那一条命令。
+
+<Tabs>
+<Tab title="Linux（NVIDIA）">
+先在主机上安装 NVIDIA 驱动与 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)。然后运行：
+
+```sh
+docker run -d --name magnitude --restart unless-stopped --gpus all \
+  -p 10100:10100 -v magnitude:/data \
+  magnitudedev/magnitude
+```
+
+CUDA 需要 Ampere 或更新的 GPU。镜像也会向工具包索取它的 Vulkan 驱动，所以像 Turing 这样的旧卡改用 Vulkan 运行。
+</Tab>
+<Tab title="Linux（AMD 或 Intel）">
+镜像自带 Mesa 的 Vulkan 驱动，所以什么都不用安装。传入主机的 GPU 设备与拥有它们的组，因为 Magnitude 在容器里以 uid 1000 运行：
+
+```sh
+docker run -d --name magnitude --restart unless-stopped \
+  --device /dev/dri \
+  --group-add "$(stat -c %g /dev/dri/renderD128)" \
+  -p 10100:10100 -v magnitude:/data \
+  magnitudedev/magnitude
+```
+
+`renderD128` 是第一块 GPU；`ls -l /dev/dri` 列出它们。没有这个组，容器打不开 GPU，Magnitude 就用 CPU 运行。
+</Tab>
+<Tab title="Linux（无 GPU）">
+```sh
+docker run -d --name magnitude --restart unless-stopped \
+  -p 10100:10100 -v magnitude:/data \
+  magnitudedev/magnitude
+```
+</Tab>
+<Tab title="macOS">
+Mac 上的容器用不了它的 GPU，所以镜像只用 CPU 运行。要全速，改为安装 [macOS 应用](macos.mdx)。仍要用容器的话，运行：
+
+```sh
+docker run -d --name magnitude --restart unless-stopped \
+  -p 10100:10100 -v magnitude:/data \
+  magnitudedev/magnitude
+```
+
+Docker Desktop 在虚拟机里运行容器，所以 Magnitude 看到的是那台虚拟机的内存，不是你 Mac 的。如果你预期放得下的模型被报告为太大，在 Docker Desktop 的 **Settings → Resources** 里调高内存限制。Colima 与 Podman 的虚拟机同理。
+</Tab>
+<Tab title="Windows">
+用带 WSL 2 后端的 Docker Desktop。Windows 上装有 NVIDIA GPU 与较新的 NVIDIA 驱动时，运行：
+
+```sh
+docker run -d --name magnitude --restart unless-stopped --gpus all \
+  -p 10100:10100 -v magnitude:/data \
+  magnitudedev/magnitude
+```
+
+Windows 上的容器用不了 AMD 或 Intel GPU；对那些，改为安装 [Windows 应用](windows.mdx)，或者去掉 `--gpus all` 用 CPU 运行。
+
+Docker Desktop 在虚拟机里运行容器，所以 Magnitude 看到的是那台虚拟机的内存，不是你电脑的。如果你预期放得下的模型被报告为太大，在 Docker Desktop 的 **Settings → Resources** 里调高内存限制。
+</Tab>
+</Tabs>
+
+Magnitude 就绪后，容器在 `docker ps` 里报告 `healthy`。用 `docker exec magnitude magnitude hardware` 查看它找到了哪块 GPU。
+
+每条命令都保留 `-v magnitude:/data`。该卷保存模型、设置、网络密钥与这个安装的标识；没有它，容器被移除时这些全部丢失。
+</Step>
+<Step title="复制网络密钥">
+Magnitude 第一次启动时会生成一个网络密钥，即容器外一切内容所用的 API 密钥，并打印它：
+
+```sh
+docker logs magnitude
+```
+</Step>
+<Step title="下载一个模型">
+```sh
+docker exec magnitude magnitude models recommend --limit 5
+docker exec magnitude magnitude models pull "MODEL_ID"
+docker exec magnitude magnitude models show "MODEL_ID"
+```
+</Step>
+<Step title="使用它">
+在浏览器打开 `http://localhost:10100` 并用该密钥登录，或把任何 OpenAI 兼容客户端指向 `http://localhost:10100/inference/v1`、以该密钥作为 API 密钥。从另一台电脑，用 Docker 主机的地址代替 `localhost`。
+</Step>
+</Steps>
+
+本页的每个其他选项都是加到第一步那条命令上的一个 flag。要修改运行中容器的 flag，用 `docker rm -f magnitude` 移除它并再运行一次命令；卷保留一切。
+
+## Docker Compose
+
+```yaml compose.yaml
+services:
+  magnitude:
+    image: magnitudedev/magnitude
+    restart: unless-stopped
+    ports:
+      - "10100:10100"
+    volumes:
+      - magnitude:/data
+    environment:
+      MAGNITUDE_NETWORK_KEY: ${MAGNITUDE_NETWORK_KEY}
+    # NVIDIA GPUs; remove for CPU or Vulkan
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  magnitude:
+```
+
+在它旁边一个 `.env` 文件里放 `MAGNITUDE_NETWORK_KEY=` 与一个长的随机值，然后运行 `docker compose up -d`。用 `docker compose exec magnitude magnitude …` 运行 CLI 命令。
+
+对 AMD 与 Intel GPU，把 `deploy` 块换成 `devices: ["/dev/dri:/dev/dri"]` 与 `group_add: ["GID"]`，其中 `GID` 是 `stat -c %g /dev/dri/renderD128` 打印的数字。对 CPU，删掉 `deploy` 块。
+
+## 网络密钥
+
+在容器里，网络访问默认开启：Magnitude 监听容器的所有接口，并要求容器外每个调用方带密钥。经发布端口的请求算作来自另一台设备。在 Docker 里，这个密钥同时授权推理请求与登录容器在 `:10100` 的浏览器应用（所以如果只让主机访问容器，就绑定 `-p 127.0.0.1:10100:10100`）。
+
+- **让 Magnitude 生成一个：** 如[运行它](#运行它)所述，第一次启动会生成密钥、把它存在卷里，并在 `docker logs magnitude` 里打印一次。在同一卷上重建容器会保留它。再次读取用：
+
+```sh
+docker exec magnitude cat /data/.magnitude/config.json
+```
+
+它在里面的 `network.apiKey`。
+
+- **或者自己设定：** 传 `-e MAGNITUDE_NETWORK_KEY=KEY`，如 Compose 与 Kubernetes 示例那样。它必须是 16 到 512 个不含空格的可打印字符；用一个长的随机值，例如 `openssl rand -hex 32` 的输出。只要该变量被设置，Magnitude 在每次启动时都用它代替保存的密钥，所以每次重建容器时都要传它。
+
+以 `Authorization: Bearer KEY` 或 `x-api-key: KEY` 发送密钥。在主机上检查它：
+
+```sh
+curl -H "Authorization: Bearer KEY" http://localhost:10100/inference/v1/models
+```
+
+客户端与 agent 见[网络访问](../api/network-access.mdx)。
+
+浏览器应用可用 IP 地址、`localhost` 或 Tailscale 名称打开。要经另一个主机名打开它，例如 `http://nas.local:10100`，把这些名称加进你的 `docker run` 命令，用逗号分隔：
+
+```sh
+-e MAGNITUDE_ALLOWED_HOSTS=nas.local,magnitude.home.arpa
+```
+
+发送密钥的请求在任何主机名下都被接受，所以其他容器可以直接用像 `http://magnitude:10100` 这样的名称，不需要这个设置。
+
+## 内存限制
+
+有内存限制时，例如 `-m 8g` 或 Kubernetes 的 `resources.limits.memory`，Magnitude 把该限制当作容器的内存并把模型适配到它。它保留 2 GB 或限制的十分之一（取较大者），所以即使是最小的推荐模型也需要约 5 GB 的限制。`docker exec magnitude magnitude hardware` 显示 Magnitude 看到的内存。
+
+## 数据与权限
+
+Magnitude 以 uid 1000 运行，主目录在 `/data`。它保存的一切都在 `/data/.magnitude`：模型在 `models/`，设置在 `config.json`，日志在 `logs/`。
+
+如示例中的命名卷会以正确的所有者创建。要改用主机目录，先让它对 uid 1000 可写：
+
+```sh
+mkdir -p /srv/magnitude
+sudo chown 1000:1000 /srv/magnitude
+```
+
+然后在你的 `docker run` 命令里用 `-v /srv/magnitude:/data` 代替 `-v magnitude:/data`。
+
+给每个容器它自己的卷。在一个已有容器正在使用的卷上启动第二个容器会立即停止并说明原因。在不能锁定文件的网络文件系统上，例如某些 NFS 共享与 `ReadWriteMany` 卷，没有什么能阻止这一点，所以要确保每个卷只有一个容器使用。
+
+Ubuntu 的 snap 版 Docker 只能挂载你主目录下的文件夹；用命名卷、主目录里的文件夹，或来自 docker.com 的 Docker。
+
+## 使用你已有的模型
+
+以只读方式挂载已有的模型文件夹。只要容器的环境指向它们，Magnitude 会自动找到 Ollama 模型与 Hugging Face 缓存。把这些 flag 加进你的 `docker run` 命令：
+
+```sh
+-v /usr/share/ollama/.ollama/models:/models/ollama:ro -e OLLAMA_MODELS=/models/ollama \
+-v "$HOME/.cache/huggingface/hub":/models/huggingface:ro -e HF_HUB_CACHE=/models/huggingface
+```
+
+`/usr/share/ollama/.ollama/models` 是 Ollama Linux 服务保存模型的地方；用户自己的 Ollama 用 `~/.ollama/models`。对任何其他的 GGUF 文件夹，挂载它，例如往 `docker run` 命令加 `-v /srv/gguf:/models/gguf:ro`，然后添加它：
+
+```sh
+docker exec magnitude magnitude models folders add /models/gguf
+docker exec magnitude magnitude models folders list
+```
+
+文件必须对 uid 1000 可读。Magnitude 只读这些文件夹。
+
+要保留同一台机器上 Linux 安装的一切、包括它下载的模型，把它的 data 目录挂载到 `/data/.magnitude`：用 `-v ~/.magnitude:/data/.magnitude` 代替 `-v magnitude:/data`，如果你的用户不是 uid 1000 就加 `--user "$(id -u):$(id -g)"`。先退出已安装的应用并停止它的服务，不要同时运行两者：没有什么能阻止它们一起使用那个目录。容器的网络访问只在容器运行时生效；该目录自己的网络设置保持不变，容器把它的密钥作为 `network.apiKey` 存在那里。
+
+## Hugging Face 登录
+
+对于受限模型、私有仓库或更高的下载限额，用你在任何设备上输入的代码登录：
+
+```sh
+docker exec -it magnitude magnitude hf login
+```
+
+登录保存在 `/data`，并在升级后保留。Magnitude 不读 `HF_TOKEN`。
+
+## 从其他容器使用它
+
+把你的应用与 Magnitude 放在同一个 Docker 网络上，例如一个 Compose 项目，并使用服务名：
+
+| 设置 | 值 |
+| --- | --- |
+| OpenAI 兼容基础 URL | `http://magnitude:10100/inference/v1` |
+| Anthropic 兼容基础 URL | `http://magnitude:10100/inference/anthropic` |
+| API 密钥 | 网络密钥 |
+
+携带密钥的请求在任何主机名下都被接受，所以服务名照原样就能用。
+
+## Kubernetes
+
+一个副本、一个持久卷、来自 Secret 的密钥与一块 NVIDIA GPU。它假定有 [NVIDIA device plugin](https://github.com/NVIDIA/k8s-device-plugin)；对 CPU，删掉 `nvidia.com/gpu` 限制。
+
+```yaml magnitude.yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: magnitude
+stringData:
+  network-key: REPLACE_WITH_A_LONG_RANDOM_KEY
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: magnitude-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: magnitude
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: magnitude
+  template:
+    metadata:
+      labels:
+        app: magnitude
+    spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: magnitude
+          image: magnitudedev/magnitude:VERSION
+          ports:
+            - containerPort: 10100
+          env:
+            - name: MAGNITUDE_NETWORK_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: magnitude
+                  key: network-key
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 10100
+            periodSeconds: 10
+            failureThreshold: 30
+          resources:
+            limits:
+              nvidia.com/gpu: 1
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: magnitude-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: magnitude
+spec:
+  selector:
+    app: magnitude
+  ports:
+    - port: 10100
+      targetPort: 10100
+```
+
+把 `VERSION` 换成一个发布版，例如 `0.2.14`，这样集群只在你更改它时才升级。`Recreate` 在新 pod 启动前停掉旧 pod，因为同一时刻只允许一个使用那个卷。在按 class 选择 NVIDIA 运行时的集群上，例如 k3s，往 pod spec 加 `runtimeClassName: nvidia`。其他 pod 用该密钥经 `http://magnitude:10100/inference/v1` 到达它；用 `kubectl exec deploy/magnitude -- magnitude …` 运行 CLI 命令。
+
+## Podman
+
+无根（rootless）Podman 4.3 或更高版本用 `--userns=keep-id` 把你的账户映射为容器里的 uid 1000。NVIDIA GPU 在 `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml` 之后使用 CDI：
+
+```sh
+mkdir -p ~/magnitude
+podman run -d --name magnitude \
+  --userns=keep-id:uid=1000,gid=1000 \
+  --device nvidia.com/gpu=all \
+  -p 10100:10100 \
+  -v ~/magnitude:/data:Z \
+  docker.io/magnitudedev/magnitude
+```
+
+在 Fedora 与 RHEL 上，`:Z` 为 SELinux 重贴该目录的标签。用 CPU 就删掉 `--device nvidia.com/gpu=all`，用 Vulkan 就用 `--device /dev/dri --group-add keep-groups`。用 `podman exec magnitude magnitude …` 运行 CLI 命令。
+
+## 日志与状态
+
+```sh
+docker logs magnitude
+docker exec magnitude magnitude status
+```
+
+推理引擎还会写 `/data/.magnitude/logs/inference.log`。
+
+## 升级
+
+容器永远不自我更新：在它里面安装的更新会在容器被重建时丢失。它会检查新版本，并在有可用版本时于日志、`magnitude status` 与 Settings 里告知。要升级，拉取镜像并在同一卷上重建容器：
+
+```sh
+docker pull magnitudedev/magnitude
+docker rm -f magnitude
+docker run -d --name magnitude ...   # the same command as before
+```
+
+用 Compose：
+
+```sh
+docker compose pull && docker compose up -d
+```
+
+替你拉取新镜像并重建容器的工具，例如 Watchtower，只要它们保留那个卷，工作方式相同。
+
+标签：`latest` 是最新的稳定发布版，`beta` 与 `alpha` 是最新的预发布版，每个发布版还有自己的标签，例如 `magnitudedev/magnitude:0.2.14`，用于固定。在预发布频道上的容器会被提供那个频道的发布版，并被提示拉取 `magnitudedev/magnitude:beta` 或 `:alpha`；固定了标签的容器在你更改它的标签时升级。
+
+## 端口 10100 已被占用
+
+如果 Magnitude 也在主机上运行，它已经占用了端口 10100。在你的 `docker run` 命令里用 `-p 10101:10100` 代替 `-p 10100:10100`，把容器发布在另一个主机端口上，并在 URL 里用那个端口。API 就在 `http://localhost:10101/inference/v1`。

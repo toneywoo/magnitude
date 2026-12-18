@@ -1,0 +1,120 @@
+---
+title: "故障排查"
+description: "找到问题并采取下一步有用的行动。"
+---
+
+> 译自 [docs/troubleshooting.mdx](../docs/troubleshooting.mdx)｜基线 commit `7664be5`（2026-12-18 随上游 main 重译）｜2026-12-13 译｜[索引与约定](INDEX.md)
+
+从应用里的 **Settings → General → Status** 或终端里的 `magnitude status` 开始。它会区分服务启动与模型加载、下载。
+
+## 从 0.3.21 或 0.3.22 升级
+
+Desktop 0.3.21 与 0.3.22 在 macOS、Windows 与 Linux 上都会应用内下载更新失败，报 "Could not download Magnitude …"。下载并运行 [magnitude.dev/download](https://magnitude.dev/download) 上最新的安装器——它会就地升级并保留你的模型、聊天与设置。
+
+## 服务起不来
+
+读 **Status** 上的错误，有 **Retry service** 就用它。如果端口 `10100` 被占用或被保留（例如被 Windows Hyper-V/WinNAT），关掉冲突的应用，或用 `MAGNITUDE_PORT`、`config.json` 里的 `network.port` 另选一个端口。无头服务器则读 `magnitude serve` 打印的错误。
+
+终端诊断：
+
+```sh
+magnitude status
+```
+
+## 另一个 Magnitude 实例在运行
+
+Desktop 开着时它就是服务方，`magnitude serve` 会打印另一个 Magnitude 应用正在服务、并等到 Desktop 退出。关掉 Desktop 的窗口可能并没有退出它，要彻底退出。如果你的账户下还有另一个 `serve` 命令在跑，先停掉那个命令再启动新的。
+
+## 找不到 Magnitude 命令
+
+打开一个**新终端**并运行 `magnitude --help`。
+
+- **macOS：** 终端安装器会自动注册 CLI；从 DMG 安装后，打开一次 Desktop 来注册它。如果安装时报了 PATH 警告，把 `~/.magnitude/bin` 加进你 shell 的 PATH。没有图形会话时，也可以直接运行 `/Applications/Magnitude.app/Contents/Resources/magnitude`。见 [macOS 安装](installation/macos.mdx)。
+- **Windows：** 安装器会更新你的用户 PATH；已开着的终端可能保留旧 PATH。PowerShell 安装脚本也会更新它所在会话的 PATH。如果命令注册失败，重跑安装器。
+- **Linux：** 桌面包拥有 `/usr/bin/magnitude`。仅 CLI 安装把命令放在 `~/.magnitude/bin/magnitude`，并把 `~/.magnitude/bin` 写进你 shell 启动文件的 PATH；打开新 shell，或用完整路径运行它。
+
+如果旧的 CLI 还在运行，检查你的终端找到的是哪个可执行文件：
+
+<Tabs>
+<Tab title="macOS / Linux">
+```sh
+command -v magnitude
+```
+</Tab>
+<Tab title="Windows">
+```powershell
+where.exe magnitude
+```
+</Tab>
+</Tabs>
+
+不要为了修复桌面 CLI 去安装旧的 npm 包。
+
+## 下载失败
+
+检查网络连接与空闲磁盘空间。在 **Models** 上读失败原因，然后点击 **Retry**。已完成的模型会保留；不需要为了修复一次失败而清空所有下载。
+
+## 模型加载不了或被停止了
+
+在 **Models** 或 **Status** 里读它的错误。关掉吃内存的应用或选一个更小的量化。模型的放得下评估并不会把那份内存从其他应用那里预留下来。更长的对话用更多内存；开一个新对话也许有帮助。
+
+停止一个模型不会删除它的文件。内存足够时用 **Load** 再试。
+
+## 我的 agent 看不到或用不了模型
+
+1. 确认模型已下载完成。
+2. 检查 **Connections**。有 **Repair connection** 就用它，或用 **Refresh connection** 刷新已连接的 agent。终端里运行 `magnitude connections sync`。
+3. 重启或重载 agent 并选中 Magnitude 的模型。
+4. 让 Magnitude 保持运行；请求仍失败就检查 `magnitude status`。
+
+具体的模型选择与网关行为见你的[集成指南](integrations/overview.mdx)。
+
+## 我的 agent 跑在 WSL、容器或另一台电脑上
+
+在那台电脑上用浏览器打开应用，并在 **Connections** 里使用 **Copy setup prompt**，或者自己把服务器的 base URL 与 API 密钥填进 agent 的配置。连接选项与错误见[网络访问](api/network-access.mdx)，WSL 网络见 [Windows 与 WSL](api/windows-wsl.mdx)。
+
+## 换了模型文件夹后我的模型不见了
+
+更改 **Model storage** 并不会搬移模型，它们还在原来的文件夹里。用 **Settings → Storage** 下显示的命令搬移它们，或用 **Use default** 切回去。
+
+## 应用更新失败
+
+打开 **Settings → About** 读错误。有 **Retry update** 就用它。想移除保留的安装器并重新下载，可以 **Discard download**。
+
+在 Linux 上，安装可能需要包管理器授权。安装器正在替换应用时不要退出它。
+
+## Windows 保存不了更新
+
+0.1.4 与 0.1.5 版本可能以 "The downloaded update could not be saved." 失败。用 Windows 安装器安装含修复的更新版本。受影响的版本无法通过自己的更新器装上修复。删除 updates 文件夹修不好它；你的模型与设置会保留。
+
+## 没有托盘图标
+
+一些 Linux 桌面不提供受支持的托盘宿主。从应用菜单打开 Magnitude。可以用 **Quit Magnitude** 停止它。
+
+## 响应比预期慢
+
+检查 **Settings → Usage**，区分生成速度与首 token 时间。加载、更长的提示词、并发的 agent、内存压力都会影响响应时间。试试更小的量化并减少同时进行的工作。
+
+## AMD GPU 上请求报 "nonfinite" 或 "device lost"
+
+在 Linux 上，这些错误通常意味着 GPU 在请求过程中停止了响应，多见于较长的提示词与 RX 400、500 系列这类老卡。先更新 Magnitude 和你系统的 Mesa 包——两者都已修复过此类故障。
+
+如果仍反复出现，检查内核日志里的 GPU 超时与重置，比如 `ring gfx timeout`：
+
+```sh
+journalctl -k -b | grep -iE "amdgpu.*(timeout|reset)"
+```
+
+如果故障后已经重启过，用 `-b -1` 读上一次启动的日志。
+
+[报告问题](#报告问题)时，请附上该输出、你的 Mesa 版本，以及出错的提示词长度。
+
+## 报告问题
+
+附上你的应用版本、操作系统、硬件、涉及的模型、确切的错误以及复现步骤。Linux 桌面问题请附上桌面环境，以及用的是 X11 还是 Wayland。
+
+附上 `~/.magnitude/logs`（Windows 上为 `%USERPROFILE%\.magnitude\logs`）里的日志：`service.log`、`inference.log` 与 `desktop.log`。
+
+从你分享的任何内容中移除凭据、提示词与私有项目数据。不要把删除整个 `.magnitude` 文件夹当作通用的修复手段。
+
+[报告 issue](https://github.com/magnitudedev/magnitude/issues)，或到 [Discord](https://discord.gg/EHt48pPWdC) 提问。

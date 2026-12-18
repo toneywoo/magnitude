@@ -1,0 +1,66 @@
+---
+title: "Cline"
+description: "把 Cline 连接到你已下载的 Magnitude 模型。"
+---
+
+> 译自 [docs/integrations/cline.mdx](../../docs/integrations/cline.mdx)｜基线 commit `6e51686`｜2026-12-13 译｜[索引与约定](../INDEX.md)
+
+## 连接
+
+1. 如有需要，先[安装 Cline](https://docs.cline.bot/getting-started/installing-cline)。
+2. 在 Magnitude 里下载一个兼容的模型。
+3. 打开 **Connections → Cline**，点击 **Connect**。
+4. 在已连接的卡片上选择一个已下载的模型，然后点击那条命令以复制它。
+5. 在你的项目文件夹里把它粘贴进你的终端。在 Windows 上用 PowerShell。
+
+从终端，`magnitude connections connect cline` 效果相同。在浏览器里，例如用[仅 CLI](../installation/cli-only.mdx)时，**Connections** 显示 **Copy setup prompt** 而不是 **Connect**：把它粘贴进你的 agent。
+
+这个连接器检测 `cline` 可执行文件并管理它的提供商配置。只装了编辑器扩展不一定让这个 CLI 集成可用。Magnitude 配置 OpenAI 兼容的提供商。
+
+## 运行 Cline
+
+在 Magnitude 里连接之后，用以下命令启动 Cline：
+
+```sh
+cline --tui --provider openai-compatible --model MODEL_ID
+```
+
+把 `MODEL_ID` 换成确切的模型 ID，例如 `gemma-4-e4b-it-qat:gguf:q4`，而不是它的显示名。**Connections** 里显示的命令已经包含你所选模型的正确 ID，所以你可以直接复制、无需编辑。让 Magnitude 保持运行；agent 请求时它会加载模型。
+
+## 配置
+
+**Connect** 会写 `~/.cline/data/settings/providers.json` 与 `~/.cline/data/settings/models.json`。位置覆盖：`CLINE_DATA_DIR` 与 `CLINE_PROVIDER_SETTINGS_PATH`。
+
+### 在另一台电脑上
+
+1. 在 Magnitude 里打开 **Settings → Network → Network access**，然后重启 Magnitude。
+2. 在另一台电脑上，用浏览器打开 `http://ADDRESS:10100`，地址用 **Reachable at** 里的，并用 **API key** 登录。
+3. 在 **Connections** 里，点击 Cline 上的 **Copy setup prompt** 并把它发给你的 agent。
+
+### 自己编辑文件
+
+`ADDRESS` 用 **Reachable at** 里的地址，`API_KEY` 用 **API key**。
+
+`~/.cline/data/settings/providers.json`：
+
+```json
+{
+  "providers": {
+    "openai-compatible": {
+      "settings": {
+        "provider": "openai-compatible",
+        "client": "openai-compatible",
+        "protocol": "openai-chat",
+        "baseUrl": "http://ADDRESS:10100/inference/v1",
+        "apiKey": "API_KEY",
+        "model": "MODEL_ID"
+      },
+      "updatedAt": "2026-01-01T00:00:00.000Z",
+      "tokenSource": "manual"
+    }
+  },
+  "lastUsedProvider": "openai-compatible"
+}
+```
+
+把 `updatedAt` 设为当前时间。没有 `updatedAt` 的提供商条目会在 Cline 下次启动时被它自己保存的设置替换。
