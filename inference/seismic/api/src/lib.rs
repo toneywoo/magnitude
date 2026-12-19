@@ -180,7 +180,7 @@ pub mod memory {
     pub use seismic_runtime::memory::{
         AllocationFailure, Backed, BackedCharge, CarvableCharge, Carved, Change, Charge, Charging,
         DropInChange, Entry, Grant, HostBlock, NoBlockingAllocationGuard, PageSize, Refused,
-        ScopedDrop, Store, Tally, Wiring, assert_blocking_allocation_allowed,
+        ScopedDrop, Store, Tally, TransientBuffer, Wiring, assert_blocking_allocation_allowed,
         enter_no_blocking_allocation,
     };
 }
@@ -478,7 +478,7 @@ pub use seismic_discovery::{
     MemoryLimits, MemoryNode, ObservationError, OwnReclaimed, PciLocation, PressureEvents,
     PressureLevel, PressureWaker, ProcessPlacement, Processors, PsiStallUs, RuntimeStatus, Sample,
     Status, StoreMemoryLimit, Supply, SystemIdentity, Wake, WiredFigures, WiredLimit,
-    IOGPU_WIRE_RELEASE_LAG, PSI_FULL_CRITICAL_PCT,
+    IOGPU_WIRE_RELEASE_LAG, MACOS_STATISTICS_WINDOW, PSI_FULL_CRITICAL_PCT,
 };
 pub use seismic_lang::forms::MetalPacking;
 /// The threads this process may run at once (`seismic-threads`): its share
@@ -903,6 +903,12 @@ impl Device {
     /// formers once load-time kernel formation has completed.
     pub fn release_formation_cache(&self) {
         self.inner.release_formation_cache()
+    }
+    /// Clear accumulated toolchain compile-time observations so optional
+    /// tuning search prices challenger compiles without mandatory-census
+    /// parallel-contention bias.
+    pub fn reset_compile_pricing(&self) {
+        self.inner.reset_compile_pricing()
     }
     /// Whether this opened device forms Metal tensor operations (false on
     /// every other backend).
@@ -1401,6 +1407,18 @@ impl Element {
     /// host threads. `None` as [`Element::decode_f32_host`].
     pub fn decode_f32_bytes_host(self, shape: &[u64], bytes: &[u8]) -> Option<Vec<u8>> {
         seismic_native_cpu::decode::decode_f32_bytes(self.0, shape, bytes)
+    }
+    /// Fast native CPU decode of canonical dense, packed-row, or external GGUF
+    /// bytes of a tensor of `shape` directly into caller-owned `out`
+    /// (`element_count * 4` little-endian `f32` bytes), avoiding intermediate
+    /// heap allocations.
+    pub fn decode_f32_bytes_into_host(
+        self,
+        shape: &[u64],
+        bytes: &[u8],
+        out: &mut [u8],
+    ) -> Option<()> {
+        seismic_native_cpu::decode::decode_f32_bytes_into(self.0, shape, bytes, out)
     }
     /// Rows of `columns` values stored as `source`, through the registered
     /// conversion of `source` into this storage, whose values are integer

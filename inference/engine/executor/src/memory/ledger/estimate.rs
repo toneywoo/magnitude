@@ -259,6 +259,84 @@ mod m5_estimate_derivation_tests {
             "optional bank growth must stop when Windows virtual commit headroom falls below reserve"
         );
     }
+
+    #[test]
+    fn allows_uma_slab_fault_guards_wired_and_unwired_uma_without_blocking_on_cap() {
+        use crate::memory::ledger::{DeviceGrant, DeviceLedgers, Ledgers, LoadShape, Sample};
+        use std::sync::Arc;
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        const BATCH: u64 = 16 * MIB;
+
+        let now = Instant::now();
+        let mk_wired = |free: u64, pressure: seismic::PressureLevel, user_cap: Option<u64>| seismic::HostSample {
+            at: now,
+            page_bytes: 16384,
+            total: 64 * GIB,
+            supply: seismic::Supply {
+                free_beyond_target: free as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 1 * GIB,
+            counted: seismic::Counted { at: now, lag: Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: Some(seismic::WiredFigures {
+                at: now,
+                wire_count: 32 * GIB,
+                limit: seismic::WiredLimit::Set(48 * GIB),
+            }),
+            harm: None,
+            pressure: Some(pressure),
+            psi_stall_us: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            user_reserve: 0,
+            user_cap,
+            commit_headroom: None,
+        };
+
+        // 1. Wired UMA (macOS Metal): healthy supply allows faulting even if a user_cap is set,
+        //    while Warn/Critical pressure or supply below pinned_reserve + batch pauses it.
+        let scope = Ledgers::new();
+        let init = mk_wired(4 * GIB, seismic::PressureLevel::Normal, Some(40 * GIB));
+        let sample = Sample::scripted(scope.changes(), init);
+        let (ledgers, _) = DeviceLedgers::unified_in(&scope, Arc::new(LoadShape { stores: Vec::new() }))
+            .read_granted(
+                &sample,
+                DeviceGrant::Wired {
+                    working_set: 48 * GIB,
+                    left: Some(16 * GIB),
+                },
+            );
+        let est = ledgers.device().estimate();
+        assert!(
+            est.allows_uma_slab_fault(&init, BATCH),
+            "wired UMA with ample supply must admit 16 MiB slab fault"
+        );
+        let warn = mk_wired(4 * GIB, seismic::PressureLevel::Warn, Some(40 * GIB));
+        assert!(
+            !est.allows_uma_slab_fault(&warn, BATCH),
+            "wired UMA under Warn pressure must pause slab faulting"
+        );
+        let tight = mk_wired(512 * MIB, seismic::PressureLevel::Normal, Some(40 * GIB));
+        assert!(
+            !est.allows_uma_slab_fault(&tight, BATCH),
+            "wired UMA with supply below pinned_reserve + batch must pause slab faulting"
+        );
+
+        // 2. Non-UMA discrete/plain host store always returns true (slabs are not demand-faulted UMA).
+        let discrete = Ledgers::new();
+        let (dev_ledgers, _) = DeviceLedgers::unified_in(&discrete, Arc::new(LoadShape { stores: Vec::new() }))
+            .read_granted(&sample, DeviceGrant::Host);
+        let dev_est = dev_ledgers.device().estimate();
+        assert!(
+            dev_est.allows_uma_slab_fault(&warn, BATCH),
+            "non-UMA store must not pause on host sample"
+        );
+    }
 }
 
 /// Update a time-decayed high-water pulse envelope (`peak_rise` or
@@ -408,10 +486,16 @@ pub(super) struct Read {
     /// The system's wired ceiling and wire count at the reading, as the
     /// sample gave them; none where no ceiling bounds the store.
     ceiling: Option<Ceiling>,
+    /// Reconciled external GPU wired bytes (`others_wired`) at the reading;
+    /// zero where no wired ceiling bounds the store.
+    pub(super) wired_others: u64,
     /// What the process wires beyond the OS's wire count:
     /// [`Estimate::unwired_shortfall`].
     unwired: u64,
     lag: seismic::Lag,
+    /// OS counter snapshot lag (`paging.counted.lag`), or zero on non-paged
+    /// device stores.
+    counted_lag: Duration,
     /// Whether the reading shows every change of the process's: others'
     /// rise is judged only between two such readings.
     shown: bool,
@@ -485,6 +569,9 @@ pub struct Estimate {
     yielding_prefix: u64,
     /// A change of the process's no reading shows yet.
     pending: bool,
+    /// Bytes of own Metal wired releases still pending AGXAccelerator flush
+    /// within `IOGPU_WIRE_RELEASE_LAG`.
+    pending_wired_release: u64,
     /// The store's readings so far with some of the process's bytes
     /// unobserved ([`Self::unobserved_resident`]).
     unobserved_readings: u64,
@@ -505,11 +592,32 @@ impl Estimate {
     }
 
     /// The store's lag: the longest any change of the process's takes to
-    /// show in its live figures ([`seismic::Lag`]). A shortage persists
-    /// across readings spanning more than it (`memory::shortage`).
+    /// show in its live figures ([`seismic::Lag`]).
     pub fn lag(&self) -> Duration {
         let lag = self.read.lag;
         lag.release.max(lag.growth)
+    }
+
+    /// Minimum persistence span before a `FloorShort` may auto-unload:
+    /// at least the store's own live change lag (`self.lag()`), at least two
+    /// OS counter refresh windows (macOS `MACOS_STATISTICS_WINDOW` on wired
+    /// unified Metal, or `counted_lag` on paged host stores such as Linux
+    /// `vm.stat_interval` / memcg `FLUSH_TIME`), and at least `min_span`.
+    pub(crate) fn unload_span(&self, min_span: Duration) -> Duration {
+        let counter_window = self.read.counted_lag.max(if self.read.ceiling.is_some() {
+            seismic::MACOS_STATISTICS_WINDOW
+        } else {
+            Duration::ZERO
+        });
+        self.lag()
+            .max(counter_window.saturating_mul(2))
+            .max(min_span)
+    }
+
+    /// Whether own Metal wired releases are still actively reconciling in
+    /// `AGXAccelerator` within `IOGPU_WIRE_RELEASE_LAG`.
+    pub(crate) fn wired_release_pending(&self) -> bool {
+        self.pending_wired_release > 0
     }
 
     /// Committed bytes held.
@@ -1004,7 +1112,7 @@ impl Estimate {
     ///
     /// Mandatory committed admission refusal (`Err(Short)`) always remains
     /// bounded by full [`Self::budget`] once backed cache is exhausted.
-    pub(super) fn admission_reserve_ceiling(&self) -> u64 {
+    pub(crate) fn admission_reserve_ceiling(&self) -> u64 {
         match self.read.policy.kind {
             StoreReserveKind::Discrete { .. } => self.bank_hold_ceiling(),
             StoreReserveKind::Host { .. }
@@ -1112,6 +1220,11 @@ impl Estimate {
     /// pinned host allocations (`Reading::pinned_reserve`): 0 on device stores.
     pub fn pinned_reserve(&self) -> u64 {
         self.read.pinned_reserve
+    }
+
+    /// OS active reclaim band (`pinned_reserve - unit`): 0 on device stores.
+    pub fn reclaim_band(&self) -> u64 {
+        self.read.pinned_reserve.saturating_sub(self.read.unit)
     }
 
     /// What the process may hold in the store for unreclaimable pinned host
@@ -1538,9 +1651,25 @@ impl Estimate {
                     seismic::WiredLimit::OsDefault => ceiling.limit,
                     seismic::WiredLimit::Set(bytes) => bytes.min(ceiling.limit),
                 };
+                // Reconcile un-flushed own Metal wired releases (matching
+                // `State::read`) so bank settlement/regrowth right after
+                // startup upload releases or shrink-then-regrow does not stall
+                // on lagged `AGXAccelerator` counters while still catching any
+                // concurrent external GPU competitor above `wired_others`.
+                let deferred_own = if self.pending_wired_release > 0
+                    && wired.at < self.read.at.at() + seismic::IOGPU_WIRE_RELEASE_LAG
+                {
+                    let raw_others_wired = wired.wire_count.saturating_sub(self.wired);
+                    raw_others_wired
+                        .saturating_sub(self.read.wired_others)
+                        .min(self.pending_wired_release)
+                } else {
+                    0
+                };
+                let effective_wired = wired.wire_count.saturating_sub(deferred_own);
                 Some(
                     effective_limit
-                        .saturating_sub(wired.wire_count)
+                        .saturating_sub(effective_wired)
                         .saturating_sub(ceiling.execution_reserve()),
                 )
             }
@@ -1572,6 +1701,44 @@ impl Estimate {
             total: sample.total,
             others: self.read.others,
         })
+    }
+
+    /// Whether faulting `batch_bytes` into already-allocated UMA bank slabs
+    /// (for example during idle `rehome_and_fill_homes` SSD import on macOS
+    /// Metal or unwired Linux/Windows UMA, where buffers are demand-paged into
+    /// `phys_footprint` on first write) stays above the store's OS supply
+    /// reserve without triggering OS memory pressure or swap growth. Non-UMA
+    /// stores always return `true` because their device slabs are already
+    /// physically backed.
+    pub fn allows_uma_slab_fault(&self, sample: &seismic::HostSample, batch_bytes: u64) -> bool {
+        let unwired_uma = self.is_unwired_unified_host();
+        let wired_uma = !unwired_uma && self.wired_limit().is_some();
+        if !unwired_uma && !wired_uma {
+            return true;
+        }
+        if matches!(
+            sample.pressure,
+            Some(seismic::PressureLevel::Warn | seismic::PressureLevel::Critical)
+        ) {
+            return false;
+        }
+        let immediate = Reading::host(sample).immediate_supply();
+        if wired_uma {
+            let live_cold = self.reconciled_cold_supply(sample, sample.total, i128::from(immediate));
+            let newly_swapped = sample.swap_used.saturating_sub(self.read.swap_used);
+            let live_supply = i128::from(immediate) + i128::from(live_cold) - i128::from(newly_swapped);
+            let reserve = i128::from(self.read.pinned_reserve)
+                + i128::from(self.guarantee())
+                + i128::from(batch_bytes);
+            live_supply >= reserve
+        } else {
+            let newly_evicted = sample.evicted_anon.saturating_sub(self.read.evicted_anon);
+            let live_supply = i128::from(immediate) - i128::from(newly_evicted);
+            let reserve = i128::from(self.read.cache_reserve.max(self.read.pinned_reserve))
+                + i128::from(self.guarantee())
+                + i128::from(batch_bytes);
+            live_supply >= reserve
+        }
     }
 
     /// Reconcile `host.supply.cold_reclaimable` against this ledger's own
@@ -1844,6 +2011,11 @@ impl State {
             prefix_unlocked_spare,
             yielding_prefix: self.yielding_prefix(),
             pending: self.journal.pending(),
+            pending_wired_release: if read.ceiling.is_some() {
+                self.journal.pending_wired_bytes()
+            } else {
+                0
+            },
             unobserved_readings: self.unobserved_readings,
             accounting_violations: self.accounting_violations,
             unwired_readings: self.unwired_readings,
@@ -2060,37 +2232,63 @@ impl State {
         let mut wired_others = prev.and_then(|before| before.wired_others);
         let mut wired_rise = 0;
         let mut wired_others_now = None;
-        if let Some(HostGrant::Wired { ceiling, .. }) = reading.grant() {
+        if let Some(HostGrant::Wired { ceiling, left }) = reading.grant() {
             let pending_release =
                 self.journal
                     .pending_wired_release(at, wired_at, seismic::IOGPU_WIRE_RELEASE_LAG);
+            // Physical RAM conservation: wired pages are strictly disjoint from
+            // live free/purgeable (`free_beyond_target`), clean file cache
+            // (`clean_cache_supply`), our own wired pages (`wired_own - unwired`),
+            // and our own compressed pages (`stored`). Using live
+            // `immediate_used` rather than `others` avoids 1 s stale
+            // `reconciled_cold` skew and never subtracts our own potentially
+            // unfaulted pageable allocations (`pageable_resident`) from an
+            // external GPU competitor's wired footprint, while still bounding
+            // stale dead-process `AGXAccelerator` counters at startup.
+            let phys_wired_cap = immediate_used
+                .saturating_sub(wired_own.saturating_sub(unwired))
+                .saturating_sub(stored);
+            // Reconcile our own live Metal allocations (`MTLDevice.currentAllocatedSize`
+            // = `ceiling.limit - left`) out of `ceiling.wired` (`AGXAccelerator`
+            // `"In use system memory"`) before attributing any excess to
+            // `others_wired`. Our uncharged Metal resources (pipelines, command
+            // buffers, driver heaps = `live_driver_delta`) are already reserved
+            // in `reserve = ceiling.execution_reserve().max(live_driver_delta)`
+            // below; subtracting only `wired_own` here would double-count our
+            // own Metal/AGX driver overhead in both `others_wired` and `reserve`.
+            let own_metal = left
+                .map(|l| ceiling.limit.saturating_sub(l))
+                .unwrap_or(0);
+            let own_metal_extra = own_metal.saturating_sub(wired_own);
             let (others_wired, rise) = match ceiling.wired.checked_sub(wired_own) {
-                Some(raw_others_wired) => {
-                    // Physical RAM conservation: other processes' wired GPU
-                    // pages are non-free, non-purgeable, non-cache, non-cold
-                    // pages and therefore cannot exceed `others`. This also
-                    // prevents stale dead-process `AGXAccelerator` counters
-                    // at startup from collapsing `wired_grant` to zero while
-                    // gigabytes of host RAM are already free.
-                    let phys_others_wired = raw_others_wired.min(others);
+                Some(above_wired_own) => {
+                    let raw_others_wired = above_wired_own.saturating_sub(own_metal_extra);
                     // IOGPU deferred-release reconciliation: Metal buffer
-                    // release returns pages to XNU immediately (`others` stays
-                    // flat) while `AGXAccelerator` `"In use system memory"`
-                    // lags 100-600 ms (M4 Pro) to multi-second (M2 Pro). Any
-                    // excess above the prior `others_wired` baseline up to our
-                    // own pending wired releases within `ceiling.release_lag`
-                    // is our own just-freed memory not yet swept from AGX,
-                    // preventing echo-shrinks and self-shrink death spirals.
-                    let deferred_own = if !settled && pending_release > 0 {
+                    // release returns pages to XNU immediately while
+                    // `AGXAccelerator` `"In use system memory"` lags
+                    // 100-600 ms (M4 Pro) to multi-second (M2 Pro). Reconcile
+                    // against `raw_others_wired` BEFORE clamping to
+                    // `phys_wired_cap` so un-flushed AGX releases are never
+                    // prematurely acknowledged when `phys_wired_cap` is small
+                    // (preventing a later false echo-shrink if CPU `others`
+                    // rises while AGX still lags).
+                    // Reconcile pending releases even on `settled = true` reads
+                    // (`settle_startup_memory` / `settle_bank_after_startup`):
+                    // `pending_release` is already age-gated by
+                    // `IOGPU_WIRE_RELEASE_LAG`, so discarding it on startup
+                    // settled reads would permanently absorb our own lagging
+                    // temporary Metal buffers into `others_wired` while keeping
+                    // `judged` / `wired_rise = 0` below.
+                    let deferred_own = if pending_release > 0 {
                         let baseline = wired_others.unwrap_or(0);
-                        phys_others_wired.saturating_sub(baseline).min(pending_release)
+                        raw_others_wired.saturating_sub(baseline).min(pending_release)
                     } else {
                         0
                     };
                     // Trim releases already flushed by AGX so subsequent
                     // external GPU wiring cannot hide behind flushed releases.
                     self.journal.acknowledge_wired_releases(at, deferred_own);
-                    let others_wired = phys_others_wired - deferred_own;
+                    let others_wired = (raw_others_wired - deferred_own).min(phys_wired_cap);
                     let judged = !settled && prev_read.is_some_and(|before| before.shown) && shown;
                     let rise = wired_others
                         .filter(|_| judged)
@@ -2105,10 +2303,10 @@ impl State {
                 // (or 0 before any such count — never `ceiling.wired` itself,
                 // which holds our own GPU-wired allocations and would halve
                 // `wired_grant` to `(ceiling.limit - reserve) / 2`), bounded
-                // by `others`, and rise by nothing (#614).
+                // by `phys_wired_cap`, and rise by nothing (#614).
                 None => {
                     self.journal.acknowledge_wired_releases(at, 0);
-                    (wired_others.unwrap_or(0).min(others), 0)
+                    (wired_others.unwrap_or(0).min(phys_wired_cap), 0)
                 }
             };
             wired_rise = rise;
@@ -2201,8 +2399,10 @@ impl State {
             peak_wired_rise_at,
             grant,
             ceiling: reading.ceiling(),
+            wired_others: wired_others_now.unwrap_or(0),
             unwired,
             lag,
+            counted_lag: reading.paging().map_or(Duration::ZERO, |paging| paging.counted.lag),
             shown,
             pressure: reading.paging().and_then(|p| p.pressure),
             evicted_anon: reading.paging().map_or(0, |p| p.evicted_anon),
@@ -2213,11 +2413,17 @@ impl State {
         };
         self.folded = Some(FoldedReading { read, wired_others, answered: prev.and_then(|before| before.answered) });
         let estimate = self.estimate_at(read, 0);
-        let cause = shortage::cause(&estimate, self.boundary.harmed(), self.boundary.pressed());
-        // Only a floor shortfall unloads: its persistence alone is kept,
-        // so a rise, harm or pressure that stood before it never makes it
-        // unload at once.
-        self.persistence.observe(at, cause.filter(|cause| matches!(cause, shortage::Cause::FloorShort { .. })));
+        if settled {
+            // A settled startup or post-idle baseline boundary never inherits
+            // stale pre-idle shortage timestamps nor seeds a pre-warmup timer.
+            self.persistence.clear();
+        } else {
+            let cause = shortage::cause(&estimate, self.boundary.harmed(), self.boundary.pressed());
+            // Only a floor shortfall unloads: its persistence alone is kept,
+            // so a rise, harm or pressure that stood before it never makes it
+            // unload at once.
+            self.persistence.observe(at, cause.filter(|cause| matches!(cause, shortage::Cause::FloorShort { .. })));
+        }
     }
 
     /// The cold pages of `reading` that are supply (§4.2): available from
