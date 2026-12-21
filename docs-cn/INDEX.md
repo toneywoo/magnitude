@@ -1,7 +1,7 @@
 # Magnitude 文档中文译本：索引与约定
 
 本目录（`docs-cn/`）是仓库根 `README.md` 与 `docs/`（docs.magnitude.dev 的 Mintlify 站点源码）的中文翻译镜像，供中文读者快速上手与查阅。
-译文基线：fork `toneywoo/magnitude` 分支 `cn`，上游基线 commit `6481d30`（跟踪 magnitudedev/magnitude，2026-12-19 随上游 main 同步；此前为 `7664be5`，2026-12-18，上游强制推送重写了历史、用移植法重建，`20d05144`，2026-12-17，`56b0ae28`，2026-12-16，`7f57385b`，2026-12-15，`6b15ae63`，2026-12-14）。
+译文基线：fork `toneywoo/magnitude` 分支 `cn`，上游基线 commit `653e41e`（跟踪 magnitudedev/magnitude，2026-12-21 随上游 main 同步；此前为 `6481d30`，2026-12-19，`7664be5`，2026-12-18，上游强制推送重写了历史、用移植法重建，`20d05144`，2026-12-17，`56b0ae28`，2026-12-16，`7f57385b`，2026-12-15，`6b15ae63`，2026-12-14）。
 
 ## 同步记录
 
@@ -14,6 +14,7 @@
 - 2026-12-17：`56b0ae28` → `20d05144`（27 个提交；docs/ 零变动，无篇目需重译，头注基线保留原值。变动为代码与 .changeset/*：swapless cgroup 的 active_file 计入、READY_RING_STAGE_COUNT 改由 routed_stage_host 发布、partial-offload 速度估计对齐、离散 VRAM 保留的准入回收等）。
 - 2026-12-18：`20d05144` → `7664be57a`（32 个提交；**上游强制推送重写了历史**，旧基线不再是祖先，main 重置到新上游、docs-cn/ 整目录移植到新基线后重建 cn）。docs/ 变动 2 篇 mdx 已重译并改头注：hardware.mdx——其他 GPU 的 Vulkan 要求 1.1 → 1.3，新增 Linux 上 AMD GPU 走 Mesa 自带 RADV 驱动一段（不需 AMDVLK/专有驱动，用 **Settings → General → Your machine** 或 `magnitude hardware` 确认 GPU 带 **Vulkan acceleration · in use**，双显卡笔记本用 `magnitude devices set` 选独显）；troubleshooting.mdx——新增"AMD GPU 上请求报 nonfinite 或 device lost"一节（老卡 RX 400/500 系列长提示词易发，先更新 Magnitude 与 Mesa，`journalctl -k -b` 查 ring gfx timeout，重启后用 `-b -1`）。其余变动为代码与 .changeset/*（Mistral 5/Nano 95B 与 Flash 422B 支持、Vulkan/Metal/CUDA 多项修复），未入镜像。
 - 2026-12-19：`7664be57a` → `6481d30b1`（27 个提交；docs/ 零变动，无篇目需重译，头注基线保留原值。变动为代码与 .changeset/*：SM120 解码回归与 M2 Pro UMA 修复、Vulkan Adreno 内联调用与除法器尾循环、mistral5 GGUF 方言支持、闲置 bank 迁出可抢占与 drafter 振荡停止等）。
+- 2026-12-21：`6481d30b1` → `653e41e1c`（131 个提交；文档改动 2 篇已重译并改头注：根 README.md——删去 Desktop 0.3.21/0.3.22 应用内更新失败的 NOTE 块（该问题已在后续版本修复）；docs/troubleshooting.mdx——删去"从 0.3.21 或 0.3.22 升级"节与"Windows 保存不了更新"节（0.1.4/0.1.5），0.3.21/0.3.22 段并入"应用更新失败"节末尾（版本号加粗）。其余变动为代码与 .changeset/*，不在镜像范围）。
 
 ## 组织约定
 

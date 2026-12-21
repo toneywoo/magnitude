@@ -33,9 +33,6 @@ Magnitude 是一个开源推理引擎，把模型铺展在你的 GPU、内存与
 - **Linux x64：** [.deb](https://magnitude.dev/api/installer?os=linux&arch=x64&package=deb) · [.rpm](https://magnitude.dev/api/installer?os=linux&arch=x64&package=rpm) · [.pkg.tar.zst](https://magnitude.dev/api/installer?os=linux&arch=x64&package=pacman)
 - **Linux ARM64：** [.deb](https://magnitude.dev/api/installer?os=linux&arch=x64&package=deb) · [.rpm](https://magnitude.dev/api/installer?os=linux&arch=x64&package=rpm)
 
-> [!NOTE]
-> **从 Desktop 0.3.21 或 0.3.22 升级？** 应用内更新在这两个版本上会失败。下载并运行上面最新的安装器（或从 [magnitude.dev/download](https://magnitude.dev/download) 获取）——它会就地升级并保留你的模型、聊天与设置。
-
 要搭服务器？只装 CLI：
 
 ```sh

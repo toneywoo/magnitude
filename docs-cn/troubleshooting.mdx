@@ -3,13 +3,9 @@ title: "故障排查"
 description: "找到问题并采取下一步有用的行动。"
 ---
 
-> 译自 [docs/troubleshooting.mdx](../docs/troubleshooting.mdx)｜基线 commit `7664be5`（2026-12-18 随上游 main 重译）｜2026-12-13 译｜[索引与约定](INDEX.md)
+> 译自 [docs/troubleshooting.mdx](../docs/troubleshooting.mdx)｜基线 commit `6481d30`（2026-12-21 随上游 main 重译）｜2026-12-13 译｜[索引与约定](INDEX.md)
 
 从应用里的 **Settings → General → Status** 或终端里的 `magnitude status` 开始。它会区分服务启动与模型加载、下载。
-
-## 从 0.3.21 或 0.3.22 升级
-
-Desktop 0.3.21 与 0.3.22 在 macOS、Windows 与 Linux 上都会应用内下载更新失败，报 "Could not download Magnitude …"。下载并运行 [magnitude.dev/download](https://magnitude.dev/download) 上最新的安装器——它会就地升级并保留你的模型、聊天与设置。
 
 ## 服务起不来
 
@@ -83,9 +79,7 @@ where.exe magnitude
 
 在 Linux 上，安装可能需要包管理器授权。安装器正在替换应用时不要退出它。
 
-## Windows 保存不了更新
-
-0.1.4 与 0.1.5 版本可能以 "The downloaded update could not be saved." 失败。用 Windows 安装器安装含修复的更新版本。受影响的版本无法通过自己的更新器装上修复。删除 updates 文件夹修不好它；你的模型与设置会保留。
+Desktop **0.3.21 与 0.3.22** 版本在 macOS、Windows 与 Linux 上都会应用内下载更新失败，报 "Could not download Magnitude …"。下载并运行 [magnitude.dev/download](https://magnitude.dev/download) 上最新的安装器——它会就地升级并保留你的模型、聊天与设置。
 
 ## 没有托盘图标
 
