@@ -1290,6 +1290,14 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     /// prevented `self.quiet()`; cleared once `IdleClass` releases or becomes
     /// empty.
     wants_idle_class_gap: Rc<std::cell::Cell<bool>>,
+    /// Device `(committed, budget)` watermark recorded when [`Self::provision`]
+    /// steps a multi-place `GroupClass` (`places > 1`) down to `1` after a
+    /// `provision_after_open` capacity refusal. While device committed bytes
+    /// stay `>= wm_committed` and device budget stays `<= wm_budget`,
+    /// `open_group_capped` caps `places` at `1` so subsequent chunks reuse the
+    /// warm 1-place `IdleClass` instead of detaching it to retry an unfeasible
+    /// multi-place upgrade.
+    multi_place_stepdown_at: Option<(u64, u64)>,
 
     /// Identity of the next target flight.
     next_flight: u64,
@@ -2146,16 +2154,22 @@ impl<'d> MemoryProbe<'d> {
         answers
     }
 
-    /// [`ExecutorDomain::observe_memory`], beside `bank`.
-    ///
-    /// # Panics
-    /// Where the device's reading fails: no decision stands without it.
+    /// [`ExecutorDomain::observe_memory`], beside `bank`. Returns empty domain
+    /// readings if the driver's memory query fails transiently (matching
+    /// `ShardedMeshExecutor::observe_memory`).
     fn observe(&self, bank: Option<&dyn ElasticBank>) -> Vec<DomainReading> {
         let _rises = bank.map(|bank| bank.hold_rises());
-        self.memory
-            .borrow_mut()
-            .refresh_reconciled(self.ledgers.host())
-            .unwrap_or_else(|error| panic!("invariant violated: the device's memory reading failed: {error}"))
+        match self.memory.borrow_mut().refresh_reconciled(self.ledgers.host()) {
+            Ok(readings) => readings,
+            Err(error) => {
+                tracing::warn!(
+                    device = %self.memory.borrow().device().info().selector(),
+                    error = %error,
+                    "memory observation failed transiently; returning empty domain readings"
+                );
+                Vec::new()
+            }
+        }
     }
 
     /// The device's ledgers read from a sample taken now, beside `bank`
@@ -2778,6 +2792,64 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// [`MEMORY_TRACE`], of the one estimate the judgment reads, and each
     /// bank holding in the store with what it holds and its derived target
     /// (`experts::derived::derive`, as the bank follows it).
+    /// Like [`Self::read_memory`], taking `bindings` when between flights
+    /// (`ReliefBoundary::Idle`): before answering a device memory shortage
+    /// that would detach `IdleClass` (`CacheKind::GraphSlots`), evict retained
+    /// `CacheKind::Prefix`, or preempt requests, yields any resident
+    /// runtime-yieldable optional drafter first.
+    pub fn read_memory_at_boundary(
+        &mut self,
+        bindings: Option<&mut StateBindings>,
+        after_idle: bool,
+        evictable: &std::collections::BTreeSet<RequestId>,
+    ) -> Result<MemoryReading, DomainError> {
+        let boundary = if bindings.is_some() {
+            crate::memory::ledger::ReliefBoundary::Idle
+        } else {
+            crate::memory::ledger::ReliefBoundary::InFlight
+        };
+        let began = Instant::now();
+        {
+            let probe = self.memory_probe();
+            if !probe.read(self.family.expert_bank(), after_idle) {
+                tracing::debug!(target: MEMORY_TRACE, "memory read deferred: a change of ours stood beside the sample");
+                return Ok(MemoryReading::Beside);
+            }
+        }
+        if let Some(bindings) = bindings {
+            if self.drafter_is_runtime_yieldable()
+                && self
+                    .resources
+                    .ledgers()
+                    .device()
+                    .shortage_would_evict_graph_slots_or_prefix(evictable)
+            {
+                let _ = self.yield_drafter_under_pressure(bindings, "memory shortage")?;
+            }
+        }
+        let cost = began.elapsed();
+        let generation = self.memory_generation();
+        let mut target_error = None;
+        let probe = self.memory_probe();
+        drop(probe.answer(evictable, boundary, || match self.family.expert_bank() {
+            Some(bank) => match self.derived_targets(bank) {
+                Ok(targets) => targets,
+                Err(error) => {
+                    target_error = Some(error);
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        }));
+        if let Some(error) = target_error {
+            return Err(error);
+        }
+        let response = self.answered.borrow_mut().owed.take();
+        Ok(MemoryReading::Read(MemoryRead { cost, generation, response }))
+    }
+
+    /// Read memory at an owner's event (`after_idle` after an idle gap) and
+    /// answer any real shortage at `boundary`.
     pub fn read_memory(
         &self,
         after_idle: bool,
@@ -4216,6 +4288,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         bindings: &mut StateBindings,
         operations: &[Operation],
     ) -> Result<DomainReservation, DomainError> {
+        self.reserve_capped(bindings, operations, None)
+    }
+
+    /// Like [`Self::reserve`], passing `max_places` into [`Self::provision_capped`]
+    /// so a mid-submit byte-capacity retry capped to 1 place never re-opens a
+    /// wide multi-place `GroupClass` inside `reserve`.
+    pub fn reserve_capped(
+        &mut self,
+        bindings: &mut StateBindings,
+        operations: &[Operation],
+        max_places: Option<usize>,
+    ) -> Result<DomainReservation, DomainError> {
         let requirements = self.requirements(operations)?;
         if requirements.claim {
             let slots = self.claim_slots(operations).expect("invariant violated: a claimable group lost its queued step");
@@ -4225,7 +4309,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             });
         }
         // The owner applied any state ceiling when it provisioned the group.
-        self.provision(bindings, operations, None)?;
+        self.provision_capped(bindings, operations, None, max_places)?;
         // Provisioning may relocate a shared tail into a fresh page. Recompute
         // row demand against that layout: the next append can now fit in place.
         let requirements = self.requirements(operations)?;
@@ -4531,6 +4615,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             group_class: None,
             idle_class: state::IdleClass::default(),
             wants_idle_class_gap,
+            multi_place_stepdown_at: None,
             answered: RefCell::default(),
             next_flight: 0,
             host_turn: None,

@@ -129,6 +129,7 @@ export interface CustomModelCommandsApi {
     readonly commit: string
     readonly architecture: Option.Option<string>
     readonly restricted: boolean
+    readonly background?: boolean
   }) => Effect.Effect<HuggingFaceRepositoryCheck, ModelCandidateError>
   readonly inspectCandidate: (reference: string) => Stream.Stream<CandidateInspectionUpdate, ModelCandidateError>
   readonly inspectCandidateResult: (reference: string) => Effect.Effect<CandidateInspection, ModelCandidateError>
@@ -225,6 +226,8 @@ export const candidateFailure = (reference: string, signedIn: boolean) => (cause
           return new HuggingFaceAccessRequired({ repository: referencedRepository(reference), access: "SignIn", message: signInRequiredMessage })
         case "hugging_face_terms_required":
           return new HuggingFaceAccessRequired({ repository: referencedRepository(reference), access: "AcceptTerms", message: termsRequiredMessage })
+        case "hugging_face_access_refused":
+          return new ModelSourceUnavailable({ reason: "Refused", message: remoteMessage(cause), retryable: false })
         case "hugging_face_repository_not_found":
           return new ModelRepositoryNotFound({ reference, message: repositoryNotFoundMessage(signedIn) })
         case "hugging_face_repository_without_gguf":
@@ -890,7 +893,13 @@ export const makeCustomModelCommandsLive = (
       })),
     ),
 
-    checkHuggingFace: ({ repository, commit, architecture, restricted }) => icn.check({ repository, commit, architecture, restricted }).pipe(
+    checkHuggingFace: ({ repository, commit, architecture, restricted, background }) => icn.check({
+      repository,
+      commit,
+      architecture,
+      restricted,
+      background: Option.fromNullable(background),
+    }).pipe(
       Effect.catchAll(candidateFailed(repository)),
       Effect.zip(assessmentsSnapshot),
       Effect.flatMap(([check, snapshot]) => check._tag === "NotAModel"

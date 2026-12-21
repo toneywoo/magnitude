@@ -2040,7 +2040,7 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
     let vulkan_sample = Sample::scripted(vulkan_scope.changes(), linux_gb10.clone());
     let vulkan_left = seismic::fixtures::GB10_VULKAN_HEAP - 4 * GB;
     let (_, vulkan_reading) = DeviceLedgers::unified_in(&vulkan_scope, shape())
-        .read_granted(&vulkan_sample, DeviceGrant::HostBudget { capacity: seismic::fixtures::GB10_VULKAN_HEAP, left: vulkan_left, dedicated: 0, dedicated_left: 0 });
+        .read_granted(&vulkan_sample, DeviceGrant::HostBudget { capacity: seismic::fixtures::GB10_VULKAN_HEAP, left: vulkan_left, dedicated: 0, dedicated_left: 0, max_block_left: None });
     assert_eq!(vulkan_reading.device.wired_limit(), None);
     assert_eq!(vulkan_reading.device.budget(), vulkan_left, "bounded by the Vulkan heap budget left");
 
@@ -6538,6 +6538,108 @@ fn issue_620_reserve_bypasses_guarantee_and_cap_and_classifies_structural_vs_liv
     assert!(!cap_live.is_structural(), "transient live pinch must NOT be marked structural");
 }
 
+/// Regression for #698 (Bug A):
+/// When `Boundary::cap` is pinned at `committed` under standing OS `Warn`
+/// pressure (e.g. a 16 GiB macOS desktop where immediate free RAM dipped into
+/// `reclaim_band`), mandatory request-state admission (`reserve` / `extend` via
+/// `reclaim_and_draw`) MUST still succeed whenever `estimate.budget()` has live
+/// headroom, while optional elastic caches (`Bank` records backing, `Grant`,
+/// `Prefix`/`Bank` growth) remain strictly capped at `Boundary::cap >= committed`.
+#[test]
+fn issue_698_mandatory_request_state_bypasses_boundary_cap_while_elastic_caches_stay_capped() {
+    const MIB: u64 = 1 << 20;
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    let page = page_rows();
+    let page_bytes = shape().state_bytes(page);
+
+    let total = 16 * GB;
+    let reclaim_band = 512 * MIB;
+    let mut sample_at = |free: u64, cold_reclaimable: u64, pressure: seismic::PressureLevel| {
+        let at = clock.next();
+        let r = Reading::host(&seismic::HostSample {
+            at,
+            page_bytes: 16 * 1024,
+            total,
+            supply: seismic::Supply {
+                free_beyond_target: i64::try_from(free).unwrap(),
+                clean_cache: 0,
+                cold_reclaimable,
+            },
+            reclaim_band,
+            counted: seismic::Counted { at, lag: Duration::ZERO },
+            cold: seismic::ColdPages { machine: 4 * GB, own: None },
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: Some(seismic::OwnReclaimed::NONE),
+            wired: None,
+            harm: Some(seismic::Harm { machine: 0, own: 0 }),
+            pressure: Some(pressure),
+            psi_stall_us: None,
+            lag: NOW,
+            user_reserve: 0,
+            user_cap: None,
+            commit_headroom: None,
+        });
+        ledger.read(ledger.sampled(at), r);
+    };
+
+    // Baseline healthy load: 5 GiB weights + 1-page request slot.
+    sample_at(6 * GB, 2 * GB, seismic::PressureLevel::Normal);
+    let _weights = commit(&ledger, 5 * GB);
+    let request_slot = slot(&ledger, page_bytes);
+    sample_at(6 * GB, 2 * GB, seismic::PressureLevel::Normal);
+
+    // Standing Warn under immediate scarcity (`free = 128 MiB <= reclaim_band = 512 MiB`)
+    // pins `Boundary::cap == committed`, while live `estimate.budget()` still has
+    // ~2.125 GiB of headroom above `committed`.
+    ledger.pressure_event();
+    sample_at(128 * MIB, 2 * GB, seismic::PressureLevel::Warn);
+    let est = ledger.estimate();
+    assert_eq!(
+        est.cap(),
+        Some(est.committed()),
+        "pressure event under scarcity with zero cache pins Boundary::cap at committed"
+    );
+    assert!(
+        est.budget() >= est.committed() + 2 * GB,
+        "live estimate.budget() still has >2 GiB headroom above committed"
+    );
+
+    // Optional elastic caches (`Records` backing and `Grant`) remain strictly capped by B.
+    assert!(
+        ledger
+            .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::PRIMARY_RECORDS, 64 * MIB))
+            .is_err(),
+        "elastic Bank backing must remain refused while Boundary::cap == committed"
+    );
+    assert!(
+        ledger
+            .change(|keeping| ledger.grant(&keeping.claims(), GrantRole::Measurement, 64 * MIB))
+            .is_err(),
+        "optional Grant must remain refused while Boundary::cap == committed"
+    );
+
+    // Mandatory request-state reservation past `request_slot` MUST succeed
+    // against live `estimate.budget()` headroom despite `Boundary::cap == committed`.
+    let req = ledger
+        .change(|keeping| ledger.reserve(&keeping.claims(), &request_slot, RequestId(1), 4 * page))
+        .expect("mandatory request state must admit when live budget has headroom despite Boundary::cap");
+    let after = ledger.estimate();
+    assert!(
+        after.cap().is_some_and(|cap| cap >= after.committed()),
+        "Estimate::cap must stay >= committed after mandatory admission"
+    );
+    // Elastic cache growth remains strictly capped even after mandatory committed grew.
+    assert!(
+        ledger
+            .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::PRIMARY_RECORDS, 64 * MIB))
+            .is_err(),
+        "elastic Bank backing must remain capped at the updated committed floor"
+    );
+    drop(req);
+}
+
 #[test]
 fn yielding_prefix_and_bank_idle_reclaim_gate_each_state_pool_independently() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7687,4 +7789,217 @@ fn metal_own_current_allocated_size_is_not_double_counted_as_others_wired() {
 
     ledger.change(|_| weights.entry().freed(&weights.entry().change(), HELD, Wired));
     drop(weights);
+}
+
+/// Regression for non-yielding transient rehome charges (`DeviceLedgers::with_transient_charges`):
+/// - At `allocatable == 0` (entire budget held by committed + `CacheKind::Bank`),
+///   `with_transient_charges` refuses cleanly with a typed capacity refusal and
+///   NEVER yields `CacheKind::Bank` / `CacheKind::Prefix`.
+/// - Even when `allocatable > 0` while `unclaimed_transient_room() == 0`
+///   (e.g. unbacked cache or another claim holds the remaining budget),
+///   `with_transient_charges` refuses without yielding any cache.
+/// - Once genuine unclaimed room opens (`unclaimed_transient_room() >= bytes`),
+///   transient allocations succeed and immediately return their reservation on
+///   drop so subsequent batches observe exact live `unclaimed_transient_room()`.
+#[test]
+fn with_transient_charges_never_yields_cache_and_refuses_at_zero_allocatable() {
+    const MB: u64 = 1 << 20;
+    const TOTAL: u64 = 8 * MB;
+    const ALLOC_WORDS: u64 = 16 * 1024; // 64 KiB in u32 elements
+
+    let catalog = seismic::Devices::discover(&[]).expect("device catalog");
+    let device = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu)
+        .expect("CPU backend opens");
+    let scope = Ledgers::new();
+    let figures = Reading::device(TOTAL, TOTAL, crate::domain::fixtures::NO_LAG);
+    let (ledgers, _) = DeviceLedgers::open_in(&scope, &device, shape()).read_scripted(figures);
+    let ledger = ledgers.device().clone();
+    let records_pool = ledger.pool_block(
+        PoolClass::PRIMARY_RECORDS,
+        NonZeroU64::new(MB).expect("non-zero block"),
+    );
+    let state_pool = ledger.pool_block(
+        PoolClass::HistoryState,
+        NonZeroU64::new(MB).expect("non-zero block"),
+    );
+
+    // 1. Fill the entire budget: 4 MiB committed + 4 MiB backed `CacheKind::Bank`.
+    //    `allocatable == 0`, `free == 0`, `unclaimed_transient_room() == 0`.
+    let weights = commit(&ledger, 4 * MB);
+    let bank = ledger.cached(CacheKind::Bank, 4 * MB).expect("bank fits");
+    assert_eq!(ledger.estimate().allocatable(), 0);
+    assert_eq!(ledger.estimate().unclaimed_transient_room(), 0);
+
+    let err = ledgers
+        .with_transient_charges(&device, CommittedKind::Upload, |charges| {
+            seismic::Tensor::zeros(charges, seismic::Element::u32(), &[ALLOC_WORDS])
+        })
+        .expect_err("transient upload must refuse at zero allocatable");
+    assert!(
+        err.capacity_refusal().is_some(),
+        "transient refusal must preserve typed capacity refusal, got {err:?}"
+    );
+    assert_eq!(
+        bank.bytes(),
+        4 * MB,
+        "non-yielding transient charges must never yield CacheKind::Bank"
+    );
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Bank), 4 * MB);
+    assert_eq!(ledger.estimate().releasing(), 0);
+
+    // 2. Even when `allocatable > 0` (2 MiB unallocated `CacheKind::Prefix` +
+    //    2 MiB backed `CacheKind::Bank`), `free == 0` so
+    //    `unclaimed_transient_room() == 0`: must still refuse and NEVER yield
+    //    either `CacheKind::Prefix` or `CacheKind::Bank`.
+    drop(bank);
+    ledger.change(|_| {
+        records_pool
+            .blocks
+            .freed(&records_pool.blocks.change(), 4 * MB, Pageable);
+    });
+    let mut clock = Clock::new();
+    let bank2 = ledger.cached(CacheKind::Bank, 2 * MB).expect("2 MiB bank fits");
+    let prefix = ledger
+        .cache(CacheKind::Prefix, 2 * MB, Reclaim::Unbacked)
+        .expect("2 MiB unbacked prefix fits");
+    assert_eq!(ledger.estimate().allocatable(), 2 * MB);
+    assert_eq!(ledger.estimate().free(), 0);
+    assert_eq!(ledger.estimate().unclaimed_transient_room(), 0);
+
+    let err2 = ledgers
+        .with_transient_charges(&device, CommittedKind::Upload, |charges| {
+            seismic::Tensor::zeros(charges, seismic::Element::u32(), &[ALLOC_WORDS])
+        })
+        .expect_err("transient upload must refuse when free == 0 even if allocatable > 0");
+    assert!(err2.capacity_refusal().is_some());
+    assert_eq!(bank2.bytes(), 2 * MB, "CacheKind::Bank must remain untouched");
+    assert_eq!(prefix.bytes(), 2 * MB, "CacheKind::Prefix must remain untouched");
+    assert_eq!(ledger.estimate().releasing(), 0);
+
+    // 3. Once genuine unclaimed room opens (+1 MiB), transient allocations
+    //    succeed across consecutive batches without yielding caches or
+    //    retaining a stale peak reservation between drops.
+    let expanded = Reading::device(TOTAL + MB, 3 * MB, crate::domain::fixtures::NO_LAG);
+    ledger.read(ledger.sampled(clock.next()), expanded);
+    let room_before = ledger.estimate().unclaimed_transient_room();
+    assert_eq!(room_before, MB);
+
+    ledgers.with_transient_charges(&device, CommittedKind::Upload, |charges| {
+        let first = seismic::Tensor::zeros(charges, seismic::Element::u32(), &[ALLOC_WORDS])
+            .expect("first transient allocation fits unclaimed room");
+        let after_first = ledger.estimate().unclaimed_transient_room();
+        assert!(after_first < room_before);
+        drop(first);
+        let second = seismic::Tensor::zeros(charges, seismic::Element::u32(), &[ALLOC_WORDS])
+            .expect("second transient allocation fits live unclaimed room");
+        assert!(
+            ledger.estimate().unclaimed_transient_room() >= after_first,
+            "second sequential transient allocation must reuse or stay within first batch footprint"
+        );
+        drop(second);
+    });
+    assert_eq!(
+        ledger.estimate().unclaimed_transient_room(),
+        room_before,
+        "exiting with_transient_charges must close holders and return all transient room"
+    );
+    assert_eq!(bank2.bytes(), 2 * MB);
+    assert_eq!(prefix.bytes(), 2 * MB);
+
+    drop((prefix, bank2, weights));
+    ledger.change(|_| {
+        records_pool
+            .blocks
+            .freed(&records_pool.blocks.change(), 2 * MB, Pageable);
+    });
+    drop((records_pool, state_pool));
+}
+
+/// Pure read-only pressure probes (`reclaim_would_evict_graph_slots_or_prefix`,
+/// `claim_would_evict_graph_slots_or_prefix`, and
+/// `ReliefPlan::yields_graph_slots_or_prefix`) must strictly follow ledger
+/// `(Value, CacheKind, EntryId)` ordering: return `false` when free room or
+/// strictly cheaper caches (`Spare`, `Table`, lower-value `Bank`) cover `need`,
+/// and `true` only when `GraphSlots` or `Prefix` would actually be reached.
+#[test]
+fn pressure_probes_detect_graph_slots_or_prefix_eviction_in_exact_value_order() {
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    read(&ledger, &mut clock, 10 * GB, 10 * GB, None);
+
+    // Hold 4 GiB committed + 1 GiB Table (val=1.0) + 2 GiB GraphSlots (val=3.0)
+    // + 2 GiB Prefix (val=4.0), leaving 1 GiB free.
+    let _committed = ledger
+        .change(|k| ledger.claim_at(&k.claims(), None, CommittedKind::Component, 4 * GB))
+        .expect("committed fits");
+    let table = ledger
+        .cache(CacheKind::Table, GB, Reclaim::Unbacked)
+        .expect("table fits");
+    table.value(Value::per_byte(1.0, NonZeroU64::new(GB).unwrap()));
+    let gs = ledger
+        .cache(CacheKind::GraphSlots, 2 * GB, Reclaim::Unbacked)
+        .expect("graph slots fit");
+    gs.value(Value::per_byte(3.0, NonZeroU64::new(2 * GB).unwrap()));
+    let prefix = ledger
+        .cache(CacheKind::Prefix, 2 * GB, Reclaim::Unbacked)
+        .expect("prefix fits");
+    prefix.value(Value::per_byte(4.0, NonZeroU64::new(2 * GB).unwrap()));
+
+    // 1. Reclaim up to 1 GiB is covered by `Table` alone (val=1.0 < GraphSlots=3.0).
+    assert!(
+        !ledger.reclaim_would_evict_graph_slots_or_prefix(GB, ReliefBoundary::Idle, |_| true, false),
+        "1 GiB reclaim covered by cheaper Table must not flag GraphSlots/Prefix"
+    );
+    // 2. Reclaim of 1.5 GiB spills past `Table` into `GraphSlots`.
+    assert!(
+        ledger.reclaim_would_evict_graph_slots_or_prefix(
+            GB + GB / 2,
+            ReliefBoundary::Idle,
+            |_| true,
+            false
+        ),
+        "1.5 GiB reclaim spilling past Table into GraphSlots must flag protected eviction"
+    );
+
+    // 3. Claim fitting in free (1 GiB) or free + Table (2 GiB) must NOT flag.
+    assert!(
+        !ledger.claim_would_evict_graph_slots_or_prefix(CommittedKind::GroupClass, GB, true, false),
+        "1 GiB claim fits in free room"
+    );
+    assert!(
+        !ledger.claim_would_evict_graph_slots_or_prefix(
+            CommittedKind::GroupClass,
+            2 * GB,
+            true,
+            false
+        ),
+        "2 GiB claim covered by 1 GiB free + 1 GiB Table must not flag"
+    );
+    // 4. Claim of 2.5 GiB spills past free + Table into GraphSlots -> MUST flag.
+    assert!(
+        ledger.claim_would_evict_graph_slots_or_prefix(
+            CommittedKind::GroupClass,
+            2 * GB + GB / 2,
+            true,
+            false
+        ),
+        "2.5 GiB claim spilling into GraphSlots must flag"
+    );
+
+    // 5. ReliefPlan::yields_graph_slots_or_prefix matches the exact same order.
+    let small_plan = ledger
+        .plan_relief(GB, Relief::CacheOnly, Frees::Room)
+        .expect("1 GiB relief covered by Table");
+    assert!(
+        !small_plan.yields_graph_slots_or_prefix(),
+        "1 GiB relief covered by Table must not report yields_graph_slots_or_prefix"
+    );
+    let large_plan = ledger
+        .plan_relief(2 * GB, Relief::CacheOnly, Frees::Room)
+        .expect("2 GiB relief takes Table + GraphSlots");
+    assert!(
+        large_plan.yields_graph_slots_or_prefix(),
+        "2 GiB relief taking GraphSlots must report yields_graph_slots_or_prefix"
+    );
+    drop((prefix, gs, table));
 }

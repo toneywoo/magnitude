@@ -301,23 +301,20 @@ impl AssessmentStructure {
     ///    (`Measured { pending: true }`).
     /// 3. Otherwise, `self.selected` (rank 0).
     pub fn next_measurement_device(&self, kernels: &Path, storage: &Path) -> &SelectedDevice {
-        if let Some(dev) = self.devices.iter().find(|dev| {
-            matches!(
-                stored_measurements(&self.topology, &dev.info, kernels, storage),
-                Measurements::Pending(_)
-            )
-        }) {
-            return dev;
+        if self.devices.len() <= 1 {
+            return &self.selected;
         }
-        if let Some(dev) = self.devices.iter().find(|dev| {
-            matches!(
-                stored_measurements(&self.topology, &dev.info, kernels, storage),
-                Measurements::Measured { pending: true, .. }
-            )
-        }) {
-            return dev;
+        let mut refining = None;
+        for dev in &self.devices {
+            match stored_measurements(&self.topology, &dev.info, kernels, storage) {
+                Measurements::Pending(_) => return dev,
+                Measurements::Measured { pending: true, .. } if refining.is_none() => {
+                    refining = Some(dev);
+                }
+                _ => {}
+            }
         }
-        &self.selected
+        refining.unwrap_or(&self.selected)
     }
 
     /// What this machine's stored records give assessment now: the selected
@@ -408,6 +405,9 @@ pub fn stored_measurements_in(
     storage: &Path,
     probes: &dyn seismic::ArtifactStore,
 ) -> Measurements {
+    if let Some(reason) = seismic::probe_floor_failure(topology, info, probes) {
+        return Measurements::Unavailable { reason };
+    }
     let records = KernelCache::measurement_records(kernels);
     let (source_info, walked) = stored_executor_costs_or_peer(topology, info, &records);
     let costs_outstanding = StoredCosts::outstanding_of(&walked);
@@ -945,6 +945,8 @@ pub fn finish_model_assessment_at_tiers(
         } => (&**facts, &**execution, tiers),
     };
     let tiers = tiers_override.unwrap_or(prepared_tiers.as_slice());
+    let _planning = seismic::PlanningSession::begin();
+    let _context_cache = magnitude_executor::assessment::ContextBoundsCacheScope::enter();
     let _scope = SizingScope::enter();
     let structure = &setup.structure;
     let pricing = structure.selected.graph_cost;
@@ -988,6 +990,8 @@ pub fn assess_context_rungs(
             facts, execution, ..
         } => (&**facts, &**execution),
     };
+    let _planning = seismic::PlanningSession::begin();
+    let _context_cache = magnitude_executor::assessment::ContextBoundsCacheScope::enter();
     let _scope = SizingScope::enter();
     let structure = &setup.structure;
     let pricing = structure.selected.graph_cost;
@@ -1047,6 +1051,8 @@ pub fn assess_tight_fit_context(
     if below_floor.is_empty() {
         return Ok(None);
     }
+    let _planning = seismic::PlanningSession::begin();
+    let _context_cache = magnitude_executor::assessment::ContextBoundsCacheScope::enter();
     let _scope = SizingScope::enter();
     let structure = &setup.structure;
     let pricing = structure.selected.graph_cost;
@@ -4104,7 +4110,7 @@ fn admit_target_headers(
                     || {
                         unsupported_weights(
                             &projector.tensors,
-                            Residency::Dequantized,
+                            Residency::Projector,
                             layout,
                         )
                     },
@@ -4474,12 +4480,14 @@ fn admit_drafter(
     })
 }
 
-/// How a stored tensor is held: packed in the backend's resident layout, or
-/// (a projector's) dequantized on the host into a dense form.
+/// How a stored component's tensors are held: packed in the backend's resident
+/// layout (`Packed`), or a projector component (`Projector`) whose quantized
+/// linear matrices stay packed when admitted and whose remaining roles
+/// dequantize on the host into a dense form.
 #[derive(Clone, Copy)]
 enum Residency {
     Packed,
-    Dequantized,
+    Projector,
 }
 
 /// Every tensor of a component (`tensors`) whose stored encoding has no
@@ -4508,7 +4516,7 @@ fn unsupported_weights(
                 layout,
             )
             .is_some(),
-            Residency::Dequantized => {
+            Residency::Projector => {
                 scaled_source_element(tensor.encoding, scales, width).is_some()
             }
         });
@@ -5575,6 +5583,36 @@ mod tests {
             matches!(meas, Measurements::Measured { pending: true, .. }),
             "upgraded Vulkan host with cached records but unrun current-revision probes must remain pending so measure_job runs catalog.probe"
         );
+
+        // If a floor-gating probe (e.g. compute_numerics) failed and is stored
+        // at the current revision, stored_measurements_in immediately reports
+        // Unavailable with the probe's diagnostic reason so multi-GPU
+        // measurement does not deadlock retrying the disqualified GPU (#757).
+        let failed_probes = seismic::MemoryStore::default();
+        let identity = topology.executor_identity(gpu.id()).unwrap();
+        seismic::store_vulkan_probes_for_test(
+            &failed_probes,
+            &identity,
+            &[(
+                "compute_numerics",
+                seismic::device::ProbeResult::Unanswerable(
+                    "gemv bfly row 0: got 0.0, expected 1.25 (16 mismatches)".into(),
+                ),
+            )],
+        );
+        let failed_meas =
+            stored_measurements_in(&topology, &gpu, cache.path(), cache.path(), &failed_probes);
+        match failed_meas {
+            Measurements::Unavailable { reason } => {
+                assert!(
+                    reason.contains("compute_numerics") && reason.contains("gemv bfly row 0"),
+                    "floor-probe-disqualified Vulkan GPU must preserve concrete diagnostic, got: {reason}"
+                );
+            }
+            _ => panic!(
+                "floor-probe-disqualified Vulkan GPU must resolve Unavailable with concrete diagnostic"
+            ),
+        }
     }
 
     #[test]

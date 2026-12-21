@@ -411,6 +411,41 @@ struct Candidate {
     reclaim: CandidateReclaim,
 }
 
+/// Whether walking `candidates` in rank order to cover `need` bytes reaches
+/// `CacheKind::GraphSlots` (`IdleClass`) or `CacheKind::Prefix` before
+/// physically reclaimable cheaper caches satisfy `need`. Credits at most
+/// `releasable_spare` (`Estimate::releasable_spare()`) across `CacheKind::Spare`
+/// pool entries so un-reclaimable `bank_spare` and pinned state-pool tails never
+/// mask an imminent `GraphSlots` / `Prefix` eviction.
+fn would_touch_graph_slots_or_prefix(
+    candidates: &[Candidate],
+    need: u64,
+    releasable_spare: u64,
+) -> bool {
+    if need == 0 {
+        return false;
+    }
+    let mut covered = 0u64;
+    let mut spare_budget = releasable_spare;
+    for candidate in candidates {
+        if matches!(candidate.kind, CacheKind::GraphSlots | CacheKind::Prefix) {
+            return true;
+        }
+        let contribution = if candidate.kind == CacheKind::Spare {
+            let take = candidate.bytes.min(spare_budget);
+            spare_budget -= take;
+            take.saturating_add(candidate.releasing)
+        } else {
+            candidate.bytes.saturating_add(candidate.releasing)
+        };
+        covered = covered.saturating_add(contribution);
+        if covered >= need {
+            return false;
+        }
+    }
+    false
+}
+
 /// One step of [`Ledger::reclaim_until`].
 enum ReclaimStep<T> {
     Done(T),
@@ -1007,28 +1042,269 @@ impl Ledger {
         })
     }
 
+    /// Whether reclaiming `need` bytes across caches matching `of` at
+    /// `boundary` in exact `(value, kind, id)` order would touch
+    /// `CacheKind::GraphSlots` (`IdleClass`) or `CacheKind::Prefix`.
+    /// Pure read-only query; mutates no ledger state.
+    pub fn reclaim_would_evict_graph_slots_or_prefix(
+        &self,
+        need: u64,
+        boundary: ReliefBoundary,
+        of: impl Fn(CacheKind) -> bool,
+        prefix_bank_gated: bool,
+    ) -> bool {
+        if need == 0 || boundary == ReliefBoundary::InFlight {
+            return false;
+        }
+        let state = self.state();
+        let empty = BTreeSet::new();
+        let read = state.reading(&self.store.identity, None);
+        let releasable_spare = state.estimate_at(read, self.rank).releasable_spare();
+        let candidates = state.reclaim_candidates(None, &of, false, &empty, boundary, prefix_bank_gated);
+        would_touch_graph_slots_or_prefix(&candidates, need, releasable_spare)
+    }
+
+    /// Whether admitting `bytes` of `kind` via `claim_at` /
+    /// `claim_within_reserve_excluding_bank` (`is_units == false`) or
+    /// `claim_units` / `claim_units_excluding_bank` (`is_units == true`) would
+    /// synchronously reclaim `CacheKind::GraphSlots` or `CacheKind::Prefix`.
+    /// Pure read-only query; mutates no ledger state.
+    pub fn claim_would_evict_graph_slots_or_prefix(
+        &self,
+        kind: CommittedKind,
+        bytes: u64,
+        allow_bank: bool,
+        is_units: bool,
+    ) -> bool {
+        if bytes == 0 {
+            return false;
+        }
+        let state = self.state();
+        let empty = BTreeSet::new();
+        let read = state.reading(&self.store.identity, None);
+        let estimate = state.estimate_at(read, self.rank);
+        let holding = Holding::Committed(kind);
+        if is_units {
+            let is_group_class = kind == CommittedKind::GroupClass;
+            let yielding = move |ck: CacheKind| {
+                matches!(ck, CacheKind::Spare | CacheKind::GraphSlots | CacheKind::Table)
+                    || (allow_bank && ck == CacheKind::Bank)
+                    || (is_group_class && matches!(ck, CacheKind::Prefix | CacheKind::Vision))
+            };
+            let hard_budget = if allow_bank {
+                estimate.budget()
+            } else {
+                estimate.admission_reserve_ceiling()
+            };
+            let held_base = if allow_bank {
+                estimate.held_now()
+            } else {
+                estimate.held_now().max(estimate.physical_resident())
+            };
+            let free = if allow_bank {
+                state
+                    .free_for(read, holding, 1, self.rank)
+                    .min(state.free(read, 1, self.rank))
+            } else {
+                let raw_free = hard_budget
+                    .saturating_sub(held_base)
+                    .min(estimate.allocatable());
+                raw_free.saturating_sub(estimate.guarantee()).min(raw_free)
+            };
+            let budget = estimate.budget();
+            let need_held = held_base.saturating_add(bytes).saturating_sub(hard_budget);
+            let need_alloc = estimate
+                .allocated()
+                .saturating_add(estimate.credited())
+                .saturating_add(bytes)
+                .saturating_sub(budget);
+            let need_hard = bytes.saturating_sub(free).max(need_held).max(need_alloc);
+            let reserve_ceiling = estimate.admission_reserve_ceiling();
+            let need_reserve = if reserve_ceiling < hard_budget {
+                estimate
+                    .held_now()
+                    .saturating_add(bytes)
+                    .saturating_sub(reserve_ceiling)
+                    .max(
+                        estimate
+                            .physical_resident()
+                            .saturating_add(bytes)
+                            .saturating_sub(reserve_ceiling),
+                    )
+            } else {
+                0
+            };
+            let need_backed = need_hard.max(need_reserve);
+            let candidates = state.reclaim_candidates(
+                None,
+                &yielding,
+                false,
+                &empty,
+                ReliefBoundary::Idle,
+                is_group_class,
+            );
+            return would_touch_graph_slots_or_prefix(
+                &candidates,
+                need_backed,
+                estimate.releasable_spare(),
+            );
+        }
+        let budget = if allow_bank {
+            estimate.budget()
+        } else {
+            estimate.admission_reserve_ceiling()
+        };
+        let held_now = estimate.held_now();
+        let free = budget.saturating_sub(held_now);
+        let beside = free.saturating_sub(estimate.guarantee()).min(free);
+        let need_alloc = estimate
+            .allocated()
+            .saturating_add(estimate.credited())
+            .saturating_add(bytes)
+            .saturating_sub(budget);
+        let need_budget_alloc = held_now.saturating_add(bytes).saturating_sub(budget);
+        let need_room = bytes.saturating_sub(beside).max(need_budget_alloc);
+        let need_reclaim = need_room.max(need_alloc);
+        let need_reserve = if allow_bank {
+            let reserve_ceiling = estimate.admission_reserve_ceiling();
+            if reserve_ceiling < budget {
+                estimate
+                    .physical_resident()
+                    .saturating_add(bytes)
+                    .saturating_sub(reserve_ceiling)
+                    .max(held_now.saturating_add(bytes).saturating_sub(reserve_ceiling))
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let need_backed = need_reclaim.max(need_reserve);
+        let of = move |ck: CacheKind| allow_bank || ck != CacheKind::Bank;
+        let candidates = state.reclaim_candidates(
+            None,
+            &of,
+            need_alloc > 0 || need_reserve > 0,
+            &empty,
+            ReliefBoundary::Idle,
+            false,
+        );
+        would_touch_graph_slots_or_prefix(&candidates, need_backed, estimate.releasable_spare())
+    }
+
+    /// Whether [`Self::reserve_pool_alloc`] for `alloc_bytes` in `class`'s
+    /// granule pool would synchronously reclaim `CacheKind::GraphSlots` or
+    /// `CacheKind::Prefix`. Pure read-only query; mutates no ledger state.
+    pub fn pool_alloc_would_evict_graph_slots_or_prefix(&self, class: PoolClass, alloc_bytes: u64) -> bool {
+        if alloc_bytes == 0 {
+            return false;
+        }
+        let state = self.state();
+        let empty = BTreeSet::new();
+        let key = PoolKey::of(class, self.rank);
+        let shortfall = state.pool_shortfall_for_alloc(key, alloc_bytes);
+        let read = state.reading(&self.store.identity, None);
+        let estimate = state.estimate_at(read, self.rank);
+        let budget = estimate.budget();
+        let reserve_ceiling = estimate.admission_reserve_ceiling();
+        let need_alloc = estimate
+            .allocated()
+            .saturating_add(estimate.credited())
+            .saturating_add(alloc_bytes)
+            .saturating_sub(budget);
+        let reserve_alloc_need = if reserve_ceiling < budget {
+            estimate
+                .physical_resident()
+                .saturating_add(alloc_bytes)
+                .saturating_sub(reserve_ceiling)
+        } else {
+            0
+        };
+        let need_backed = if shortfall > 0 {
+            let held_now = estimate.held_now();
+            let free = budget.saturating_sub(held_now);
+            let beside = free.saturating_sub(estimate.guarantee()).min(free);
+            let need_budget_ext = held_now.saturating_add(shortfall).saturating_sub(budget);
+            let need_room = shortfall.saturating_sub(beside).max(need_budget_ext);
+            let need_reclaim = need_room.max(need_alloc);
+            let need_reserve = if reserve_ceiling < budget {
+                reserve_alloc_need.max(held_now.saturating_add(shortfall).saturating_sub(reserve_ceiling))
+            } else {
+                0
+            };
+            need_reclaim.max(need_reserve)
+        } else {
+            need_alloc.max(reserve_alloc_need)
+        };
+        if need_backed == 0 {
+            return false;
+        }
+        let candidates = state.reclaim_candidates(
+            Some(key),
+            &|_| true,
+            need_alloc > 0 || reserve_alloc_need > 0,
+            &empty,
+            ReliefBoundary::Idle,
+            false,
+        );
+        would_touch_graph_slots_or_prefix(&candidates, need_backed, estimate.releasable_spare())
+    }
+
     /// Hold up to `most` whole `unit`s of committed memory of `kind`,
     /// synchronously reclaiming eligible [`Reclaim::Backed`] cache OUTSIDE the
     /// ledger mutex via [`Self::reclaim_until`] before inserting the claim.
-    pub(super) fn admit_units(&self, kind: CommittedKind, unit: NonZeroU64, most: u64) -> (EntryId, u64) {
+    ///
+    /// When `allow_bank` is `false` (used by optional multi-place `GroupClass`
+    /// while an elastic expert bank is 100% resident), `CacheKind::Bank` is
+    /// excluded from yielding candidates and admission is bounded by
+    /// [`Estimate::admission_reserve_ceiling`] so optional multi-place width
+    /// never crosses into bank eviction.
+    pub(super) fn admit_units(
+        &self,
+        kind: CommittedKind,
+        unit: NonZeroU64,
+        most: u64,
+        allow_bank: bool,
+    ) -> (EntryId, u64) {
         assert!(!matches!(kind, CommittedKind::Request(_)), "a request's state is reserved by its own path, never in units");
         let is_group_class = kind == CommittedKind::GroupClass;
         let yielding = move |ck: CacheKind| {
-            matches!(ck, CacheKind::Spare | CacheKind::GraphSlots | CacheKind::Table | CacheKind::Bank)
+            matches!(ck, CacheKind::Spare | CacheKind::GraphSlots | CacheKind::Table)
+                || (allow_bank && ck == CacheKind::Bank)
                 || (is_group_class && matches!(ck, CacheKind::Prefix | CacheKind::Vision))
         };
         self.reclaim_until(ReliefBoundary::Idle, |state, exhausted, reclaimed, boundary| {
             let read = state.reading(&self.store.identity, None);
             let estimate = state.estimate_at(read, self.rank);
             let holding = Holding::Committed(kind);
-            let free = state
-                .free_for(read, holding, most, self.rank)
-                .saturating_add(reclaimed)
-                .min(state.free(read, most, self.rank));
+            let hard_budget = if allow_bank {
+                estimate.budget()
+            } else {
+                estimate.admission_reserve_ceiling()
+            };
+            let held_base = if allow_bank {
+                estimate.held_now()
+            } else {
+                estimate.held_now().max(estimate.physical_resident())
+            };
+            let free = if allow_bank {
+                state
+                    .free_for(read, holding, most, self.rank)
+                    .saturating_add(reclaimed)
+                    .min(state.free(read, most, self.rank))
+            } else {
+                let raw_free = hard_budget
+                    .saturating_sub(held_base)
+                    .min(estimate.allocatable());
+                raw_free
+                    .saturating_sub(estimate.guarantee())
+                    .saturating_add(reclaimed)
+                    .min(raw_free)
+            };
             let candidates = state.reclaim_candidates(None, &yielding, false, exhausted, boundary, is_group_class);
             let reclaimable_room: u64 = candidates.iter().map(|c| c.bytes).sum();
             let reclaimable_shed: u64 = candidates.iter().map(|c| c.releasing).sum::<u64>().min(estimate.shed());
-            let held_overhang = estimate.held_now().saturating_sub(estimate.budget());
+            let held_overhang = held_base.saturating_sub(hard_budget);
             let cover = free
                 .saturating_add(reclaimable_room)
                 .saturating_add(reclaimable_shed)
@@ -1044,11 +1320,11 @@ impl Ledger {
                 return ReclaimStep::Done((state.insert_for_rank(holding, 0, self.rank), 0));
             }
             let budget = estimate.budget();
-            let need_held = estimate.held_now().saturating_add(bytes).saturating_sub(budget);
+            let need_held = held_base.saturating_add(bytes).saturating_sub(hard_budget);
             let need_alloc = estimate.allocated().saturating_add(estimate.credited()).saturating_add(bytes).saturating_sub(budget);
             let need_hard = bytes.saturating_sub(free).max(need_held).max(need_alloc);
             let reserve_ceiling = estimate.admission_reserve_ceiling();
-            let need_reserve = if reserve_ceiling < budget {
+            let need_reserve = if reserve_ceiling < hard_budget {
                 estimate
                     .held_now()
                     .saturating_add(bytes)
@@ -1087,10 +1363,19 @@ impl Ledger {
                 return ReclaimStep::Done((state.insert_for_rank(holding, bytes, self.rank), units));
             }
             // No live reclaimer remains: admit only as many units as free +
-            // unbacked room and physical `allocatable` actually cover.
-            let physical_units = most.min(free.saturating_add(unbacked_room).min(estimate.allocatable()) / unit.get());
+            // unbacked room (less any ceiling overhang) and physical `allocatable`
+            // actually cover.
+            let physical_room = free
+                .saturating_add(unbacked_room)
+                .saturating_sub(held_overhang)
+                .min(estimate.allocatable());
+            let physical_units = most.min(physical_room / unit.get());
             let physical_bytes = physical_units * unit.get();
-            let owed = state.give_unbacked(physical_bytes.saturating_sub(free), &yielding, holding, self.rank, boundary, is_group_class);
+            if physical_bytes == 0 {
+                return ReclaimStep::Done((state.insert_for_rank(holding, 0, self.rank), 0));
+            }
+            let need_unbacked = physical_bytes.saturating_add(held_overhang).saturating_sub(free);
+            let owed = state.give_unbacked(need_unbacked, &yielding, holding, self.rank, boundary, is_group_class);
             assert_eq!(owed, 0, "free and unbacked cache cover the units counted from them");
             ReclaimStep::Done((state.insert_for_rank(holding, physical_bytes, self.rank), physical_units))
         })
@@ -1128,12 +1413,15 @@ impl Ledger {
                 None
             } else {
                 // Mandatory request state may draw through transient `others`
-                // jitter (`allow_guarantee: true`, matching `claim_at`,
-                // `backing`, and `reserve_pool_alloc`), while continuing to
-                // respect an active OS pressure/thrash `Boundary::cap`
-                // (`within_boundary: true`) so an idle load under real OS
-                // pressure never grows past `B` into swap thrash; refusals
-                // caused by `B` or live supply are classified as `RefusalScope::Live`
+                // jitter (`allow_guarantee: true`) and is decoupled from the
+                // elastic-cache `Boundary::cap` (`within_boundary: false`,
+                // matching `claim_at`, `HistoryState`/`RecurrentState` `backing`,
+                // and `reserve_pool_alloc`) so a stale elastic cap pinned under
+                // standing OS pressure cannot refuse mandatory request KV state
+                // while live `estimate.budget()` still has headroom (#698).
+                // Optional elastic caches (`Bank`, `Table`, `Prefix`, `Grant`)
+                // remain strictly bounded by `Boundary::cap` (>= `committed`).
+                // Refusals caused by live supply remain `RefusalScope::Live`
                 // (retryable 503) rather than permanent 400 (#620).
                 let policy = AdmitPolicy {
                     at: None,
@@ -1143,7 +1431,7 @@ impl Ledger {
                     exact_alloc: None,
                     of: |ck: CacheKind| !ck.valued(),
                     budget: AdmitBudget::Store,
-                    within_boundary: true,
+                    within_boundary: false,
                     allow_guarantee: true,
                 };
                 match state.try_admit(&self.store.identity, self.rank, &policy, exhausted, reclaimed, boundary) {
@@ -1156,16 +1444,13 @@ impl Ledger {
                             .expect("invariant violated: try_admit refused without a reading");
                         let structural_budget = estimate.structural_budget();
                         let live_budget = estimate.budget();
-                        let effective_live = estimate
-                            .cap()
-                            .map_or(live_budget, |cap| live_budget.min(cap));
                         let scope = if state.committed.saturating_add(rem) > structural_budget {
                             let avail = drawn
                                 .saturating_add(structural_budget.saturating_sub(state.committed));
                             RefusalScope::Structural { available: avail }
-                        } else if state.committed.saturating_add(rem) > effective_live {
+                        } else if state.committed.saturating_add(rem) > live_budget {
                             let avail = drawn
-                                .saturating_add(effective_live.saturating_sub(state.committed));
+                                .saturating_add(live_budget.saturating_sub(state.committed));
                             RefusalScope::Live { available: avail }
                         } else {
                             RefusalScope::Live {

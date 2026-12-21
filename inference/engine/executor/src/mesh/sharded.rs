@@ -16290,6 +16290,7 @@ impl ShardedMeshExecutor {
         for (rank_idx, rank) in self.ranks.iter().enumerate() {
             if let Some(bank) = &rank.bank {
                 let ledgers = &rank.resident.ledgers;
+                let mut device_observation_failed = false;
                 if let Some(catalog) = catalog.as_ref() {
                     if let Some(sample) = Sample::try_now(
                         ledgers.changes(),
@@ -16297,12 +16298,22 @@ impl ShardedMeshExecutor {
                         std::time::Instant::now,
                         || catalog.device_status(&rank.device),
                     ) {
-                        let _ = ledgers.read(&rank.device, &sample);
+                        if let Some(error) = ledgers.try_read_after(&rank.device, &sample, false).device_error {
+                            tracing::warn!(
+                                rank = rank_idx,
+                                device = %rank.device.info().selector(),
+                                error = %error,
+                                "multi-GPU rank device memory observation failed during settle; keeping floor until live poll"
+                            );
+                            device_observation_failed = true;
+                        }
                     }
                 }
-                let reserve = self.rank_device_growth_reserve(rank_idx, mesh_occupied);
-                bank.settle_device_bank_sync(ledgers, reserve)
-                    .map_err(|e| format!("rank {} settle_streamed_banks: {e}", rank.rank))?;
+                if !device_observation_failed {
+                    let reserve = self.rank_device_growth_reserve(rank_idx, mesh_occupied);
+                    bank.settle_device_bank_sync(ledgers, reserve)
+                        .map_err(|e| format!("rank {} settle_streamed_banks: {e}", rank.rank))?;
+                }
             }
         }
         Ok(())
@@ -16313,6 +16324,27 @@ impl ShardedMeshExecutor {
     /// `ExecutorDomain::begin_host_backing` for `P = 1`). Idempotent and a
     /// safe no-op on unified memory or banks with `host_slots == 0`.
     pub fn begin_host_backing(&self) -> Result<(), String> {
+        // Take a fresh post-`settle_streamed_banks` reading (`after_idle = true`)
+        // so every rank's VRAM growth commit (e.g. Windows WDDM 1:1 commit) and
+        // driver overhead are absorbed into `HostRam` before sizing host tiers
+        // across ranks (matching `ExecutorDomain::begin_host_backing`, Issue #714).
+        if let Some(catalog) = self.cached_catalog().cloned() {
+            if let Some(rank) = self.ranks.iter().find(|r| {
+                r.bank
+                    .as_ref()
+                    .is_some_and(|b| b.has_planned_host_tier())
+            }) {
+                let ledgers = &rank.resident.ledgers;
+                if let Some(sample) = crate::memory::ledger::Sample::try_now(
+                    ledgers.changes(),
+                    &rank.device,
+                    std::time::Instant::now,
+                    || catalog.device_status(&rank.device),
+                ) {
+                    let _ = ledgers.read_after(&rank.device, &sample, true);
+                }
+            }
+        }
         let shared_host_ranks = self
             .ranks
             .iter()
@@ -16830,6 +16862,7 @@ impl ShardedMeshExecutor {
             let ledgers = &rank.resident.ledgers;
             let before_slots = bank.slots();
             let before_host = bank.host_slots();
+            let mut device_observation_failed = false;
             if let Some(catalog) = catalog.as_ref() {
                 if let Some(sample) = Sample::try_now(
                     ledgers.changes(),
@@ -16837,10 +16870,20 @@ impl ShardedMeshExecutor {
                     std::time::Instant::now,
                     || catalog.device_status(&rank.device),
                 ) {
-                    let _ = ledgers.read(&rank.device, &sample);
+                    if let Some(error) = ledgers.try_read_after(&rank.device, &sample, false).device_error {
+                        tracing::warn!(
+                            rank = rank_idx,
+                            device = %rank.device.info().selector(),
+                            error = %error,
+                            "multi-GPU rank device memory observation failed; deferring bank growth until next poll"
+                        );
+                        device_observation_failed = true;
+                        active = true;
+                    }
                 }
             }
             let allow_grow = permit_growth
+                && !device_observation_failed
                 && match self.rank_growth_backoff.get(rank_idx).and_then(|b| *b) {
                     Some((until, _)) if now < until => false,
                     _ => true,
@@ -34223,8 +34266,19 @@ mod tests {
                 domain
                     .open_served(&mut bindings, req, None)
                     .expect("open served");
-                let (p1_logits, b1) =
-                    run_p1_step(domain, bindings, req, WorkKind::Prefill, toks, 0);
+                // Chunk P=1 prefill at `chunk_rows = 24` to match P=2's per-place
+                // GEMM row shape and avoid synthetic top-k router tie flips between
+                // 96/92-row and 24-row prefill passes.
+                let mut b1 = bindings;
+                let mut p1_logits = Vec::new();
+                let mut pos = 0usize;
+                for chunk in toks.chunks(chunk_rows as usize) {
+                    let (logits, b_next) =
+                        run_p1_step(domain, b1, req, WorkKind::Prefill, chunk, pos);
+                    b1 = b_next;
+                    p1_logits = logits;
+                    pos += chunk.len();
+                }
                 let (decode_logits, b2) = if follow_decode {
                     let next_tok = argmax(&p1_logits);
                     let (dlogits, b2) = run_p1_step(
@@ -34246,8 +34300,8 @@ mod tests {
                 run_case(&mut domain, bindings, RequestId(1), &exact_tokens, true);
             let (grouped_l, _, mut b2) =
                 run_case(&mut domain, b1, RequestId(2), &grouped_tail_tokens, false);
-            // For Case C (53 = 48 + 5), P=2 executes the 5-token tail via `StepRoute::Decode`
-            // (1-token decode steps), so match that route on P=1 (`48` prefill + `5 × 1` decode)
+            // For Case C (53 = 2 * 24 + 5), P=2 executes the 5-token tail via `StepRoute::Decode`
+            // (1-token decode steps), so match that route on P=1 (`2 * 24` prefill + `5 × 1` decode)
             // to avoid GEMM-vs-GEMV top-k router tie flips on synthetic weights.
             let decode_tail_l = {
                 let req = RequestId(3);
@@ -34257,14 +34311,20 @@ mod tests {
                 domain
                     .open_served(&mut b2, req, None)
                     .expect("open served C");
-                let (_, mut b_cur) = run_p1_step(
-                    &mut domain,
-                    b2,
-                    req,
-                    WorkKind::Prefill,
-                    &decode_tail_tokens[..48],
-                    0,
-                );
+                let mut b_cur = b2;
+                let mut pos = 0usize;
+                for chunk in decode_tail_tokens[..48].chunks(chunk_rows as usize) {
+                    let (_, b_next) = run_p1_step(
+                        &mut domain,
+                        b_cur,
+                        req,
+                        WorkKind::Prefill,
+                        chunk,
+                        pos,
+                    );
+                    b_cur = b_next;
+                    pos += chunk.len();
+                }
                 let mut last_logits = Vec::new();
                 for (i, &tok) in decode_tail_tokens[48..].iter().enumerate() {
                     let (dl, b_next) = run_p1_step(
