@@ -7,7 +7,7 @@ import { makeHostActions } from "./host-actions"
 import { UpdateSetupRefused, updateSetupReason } from "./update-setup"
 import { RunningFromDiskImage, runsFromDiskImage, startupFailureDetail } from "./startup-failure"
 import { nativeQuitFailureDecision, resolveQuitFailure } from "./quit-failure"
-import { buildApplicationMenu } from "./application-menu"
+import { buildApplicationMenu, buildContextMenu } from "./application-menu"
 import { buildTrayMenu, MODEL_STATUS_ITEM } from "./tray-menu"
 import { loadTrayStatusRow } from "./tray-status"
 import { initializeLoginStartup, makeLoginStartup, WINDOWS_APPLICATION_ID } from "./login-startup"
@@ -26,9 +26,10 @@ import { slate } from "@magnitudedev/client-common"
 import { DESKTOP_APP_ORIGIN, handleAppProtocol, resolveRendererDir } from "./app-protocol"
 import { developmentRelaunchExitCode, rendererServedByDevServer } from "./development-relaunch"
 import { relaunchLinuxPackage } from "./linux-relaunch"
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, powerMonitor, session, shell, Tray } from "electron"
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, powerMonitor, session, shell, Tray } from "electron"
 import { join, resolve, dirname } from "node:path"
-import { homedir } from "node:os"
+import { homedir, tmpdir } from "node:os"
+import { isPathInsideDirectory } from "@magnitudedev/storage"
 import { fileURLToPath } from "node:url"
 import { Cause, Context, Deferred, Duration, Effect, Either, Exit, Fiber, Layer, Option, Queue, Ref, Runtime, Schema, Schedule, Scope, Stream } from "effect"
 import { RpcServer } from "@effect/rpc"
@@ -59,6 +60,16 @@ import { configureElectronProxy, electronNetFetch } from "./proxy"
 
 app.setName("Magnitude")
 if (process.platform === "win32") app.setAppUserModelId(WINDOWS_APPLICATION_ID)
+// Never keep a working-directory handle inside the Windows installation tree: Start Menu
+// shortcuts and Explorer launches set cwd=$INSTDIR, which any detached child (browser,
+// editor, crashpad) would inherit without FILE_SHARE_DELETE and block upgrades/uninstall.
+if (process.platform === "win32" && app.isPackaged) {
+  try {
+    if (isPathInsideDirectory(process.cwd(), dirname(process.execPath), "win32")) {
+      process.chdir(tmpdir())
+    }
+  } catch { /* best-effort */ }
+}
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, "../../..")
 const background = process.argv.includes("--background") || (process.platform === "darwin" && app.isPackaged && app.getLoginItemSettings({ type: "mainAppService" }).wasOpenedAtLogin)
@@ -590,6 +601,18 @@ const program = Effect.scoped(Effect.gen(function* () {
       "Content-Security-Policy": [`default-src 'self'; script-src 'self' 'wasm-unsafe-eval'${app.isPackaged ? "" : " 'unsafe-inline'"}; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*`],
     } }))
     value.webContents.on("will-navigate", event => event.preventDefault())
+    value.webContents.on("context-menu", (_event, params) => {
+      const template = buildContextMenu({
+        ...params,
+        hasClipboardImage: params.isEditable && !params.editFlags.canPaste
+          && clipboard.availableFormats().some(format => format.startsWith("image/")),
+      }, {
+        replaceMisspelling: word => value.webContents.replaceMisspelling(word),
+        addToDictionary: word => value.webContents.session.addWordToSpellCheckerDictionary(word),
+        copyText: text => clipboard.writeText(text),
+      })
+      if (template.length > 0) Menu.buildFromTemplate(template).popup({ window: value })
+    })
     // Links open in the browser: web pages (a model source, a page a chat links to, a server on localhost) and
     // email addresses. Any other scheme could start another program, so it is not opened.
     value.webContents.setWindowOpenHandler(({ url }) => {

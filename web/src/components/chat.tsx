@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useRef, useState, type MouseEvent } from "react"
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react"
 import { Atom, RegistryContext, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Cause, Effect, Option, Schema } from "effect"
 import {
@@ -68,7 +68,8 @@ export function ChatPage({ observation }: { observation?: ServiceObservation }) 
       if (Result.isFailure(observation.service)) {
         return <ErrorNotice title="Magnitude needs your attention" description="The inference service is unavailable." />
       }
-      return <ChatSkeleton startingService existing={id !== null} />
+      const stopping = service?._tag === "Stopping"
+      return <ChatSkeleton startingService={!stopping} stoppingService={stopping} existing={id !== null} />
     }
   }
   return <ChatView key={id ?? "new"} id={id} select={select} modelsSettled={modelsSettled} />
@@ -181,6 +182,25 @@ function ChatView({
     setNotice(errorText(result) ?? "This action could not be completed. Please try again.")
   }
   const [submitting, setSubmitting] = useState(false)
+  const [composerExpanded, setComposerExpanded] = useState(false)
+  const savedScrollTop = useRef<number | null>(null)
+  const toggleComposerExpanded = useCallback((next?: boolean) => {
+    setComposerExpanded((current) => {
+      const expanded = next ?? !current
+      if (expanded && !current && scroller.current) {
+        savedScrollTop.current = scroller.current.scrollTop
+      }
+      return expanded
+    })
+  }, [])
+  useLayoutEffect(() => {
+    if (composerExpanded) return
+    const node = scroller.current
+    if (!node || savedScrollTop.current === null) return
+    node.scrollTop = follow.current ? node.scrollHeight : savedScrollTop.current
+    lastScrollTop.current = node.scrollTop
+    savedScrollTop.current = null
+  }, [composerExpanded])
   const changing = submitting || (id !== null && !view) || saveState.waiting || sendState.waiting
   const patch = (change: SessionConfigChange) => {
     if (changing) return
@@ -242,6 +262,7 @@ function ChatView({
       lastScrollTop.current = scroller.current.scrollTop
     }
     // The draft empties as the message leaves, so what is typed while it is sent stays; a failed send puts it back.
+    setComposerExpanded(false)
     setDraft({ ...emptyDraft, settings: current.settings, ...(current.cwd !== undefined ? { cwd: current.cwd } : {}) })
     setSubmitting(true)
     let invalidFolder = false
@@ -294,17 +315,25 @@ function ChatView({
       failed(registry.get(client.Session.StopTurn))
     }
   }
-  const onEditPending = async (message: PendingMessage) => {
-    if (!id) return
+  const onEditPending = async (message: PendingMessage): Promise<boolean> => {
+    if (!id) return false
     try {
       returnToComposer([await withdraw({ sessionId: id, messageId: message.id })])
+      return true
     } catch {
       failed(registry.get(client.Session.WithdrawMessage))
+      return false
     }
   }
-  const onSendNow = (message: PendingMessage) => {
-    if (!id) return
-    sendNow({ sessionId: id, messageId: message.id }).catch(() => failed(registry.get(client.Session.SendNow)))
+  const onSendNow = async (message: PendingMessage): Promise<boolean> => {
+    if (!id) return false
+    try {
+      await sendNow({ sessionId: id, messageId: message.id })
+      return true
+    } catch {
+      failed(registry.get(client.Session.SendNow))
+      return false
+    }
   }
   const openInPanel = useOpenInPanel()
   const openFile = useCallback((path: string) => openInPanel({ _tag: "path", path }), [openInPanel])
@@ -373,9 +402,9 @@ function ChatView({
       </div>
       <div className="relative flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
-          <div ref={scroller} onScroll={followScroll} onClickCapture={holdPlace} className="chat-scroll relative min-h-0 flex-1 overflow-y-auto">
+          <div ref={scroller} onScroll={followScroll} onClickCapture={holdPlace} className={composerExpanded ? "chat-scroll relative hidden min-h-0 flex-1 overflow-y-auto" : "chat-scroll relative min-h-0 flex-1 overflow-y-auto"}>
             {id && Result.isInitial(watched) && opening?.sessionId === id ? (
-              <div className="mx-auto max-w-[760px] space-y-5 pb-8 pt-7 pr-1">
+              <div className="chat-column mx-auto space-y-5 pb-8 pt-7 pr-1">
                 <Transcript entries={[opening.entry]} live={idleLive} running actions={{ sessionId: id, notify: setNotice, openFile, openBlob, openPart, modelName: modelLabel }} />
               </div>
             ) : loadingConversation ? (
@@ -400,7 +429,7 @@ function ChatView({
                 </h2>
               </div>
             ) : (
-              <div ref={pinTranscript} className="mx-auto max-w-[760px] space-y-5 pb-8 pt-7 pr-1">
+              <div ref={pinTranscript} className="chat-column mx-auto space-y-5 pb-8 pt-7 pr-1">
                 <Transcript
                   entries={view.transcript.entries}
                   live={view.live}
@@ -410,7 +439,7 @@ function ChatView({
               </div>
             )}
           </div>
-          <div className="mx-auto w-full max-w-[760px] shrink-0 pb-4 pt-3">
+          <div className={composerExpanded ? "chat-column-expanded mx-auto flex min-h-0 w-full flex-1 flex-col pb-4 pt-2" : "chat-column mx-auto w-full shrink-0 pb-4 pt-3"}>
             {(notice || error) && (
               <div role="alert" className="mb-3 flex items-start justify-between gap-3 text-xs leading-5 text-red-600 dark:text-red-400">
                 <span>{notice ?? error}</span>
@@ -434,11 +463,16 @@ function ChatView({
               onSubmit={() => void submit()}
               onStop={() => void onStop()}
               onSendNow={onSendNow}
-              onEditPending={(message) => void onEditPending(message)}
+              onEditPending={onEditPending}
               context={view?.context}
               compacting={view?.live.compacting ?? false}
               inputRef={input}
               notify={setNotice}
+              expanded={composerExpanded}
+              onToggleExpanded={() => {
+                toggleComposerExpanded()
+                requestAnimationFrame(() => input.current?.focus())
+              }}
               permissions={id && !view ? null :
                 <PermissionsPicker mode={mode} disabled={changing} onChange={next => patch({ field: "mode", mode: next })} />}
               controls={

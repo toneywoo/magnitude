@@ -501,6 +501,16 @@ pub(super) struct RuntimeDrafterYield {
     /// full unloads (where `loader.own_bytes()` drops to `0` on UMA/CPU) so
     /// `drafter_fits_without_pressure` still knows the restore footprint.
     yielded_bytes: u64,
+    /// Expert-bank slot count at the moment the drafter was runtime-yielded,
+    /// so elastic partial-bank growth into the yielded drafter's footprint is
+    /// credited as releasable room at idle re-probe and reclaimed bank-first
+    /// when restoring the drafter.
+    yielded_bank_slots: u64,
+    /// Elastic partial-bank growth bytes recorded when an idle re-probe window
+    /// opens, reclaimed from `Spare` / `Table` / `Bank` before `claim_growth`
+    /// restores the drafter so warm `GraphSlots` (`IdleClass`) and `Prefix`
+    /// are not evicted and `held_now` stays at or below `bank_hold_ceiling`.
+    restore_bank_reclaim_bytes: u64,
     yielded_at_steps: u64,
     yielded_host_tier_epoch: u64,
     last_structural_epoch: Option<u64>,
@@ -512,9 +522,70 @@ pub(super) struct RuntimeDrafterYield {
     counterfactual_rejected: Option<CounterfactualRejection>,
 }
 
+enum RuntimeYieldKind {
+    Pressure { next_reprobe_at_steps: u64 },
+    SustainedPlain { next_reprobe_at_steps: u64 },
+    Counterfactual(CounterfactualTrial),
+}
+
 impl RuntimeDrafterYield {
     pub(super) fn is_yielded(&self) -> bool {
         self.yielded
+    }
+
+    pub(super) fn clear_restore_bank_reclaim(&mut self) {
+        self.restore_bank_reclaim_bytes = 0;
+    }
+
+    fn enter_yield(
+        &mut self,
+        kind: RuntimeYieldKind,
+        yielded_bytes: u64,
+        yielded_bank_slots: u64,
+        decode_steps: u64,
+        host_tier_epoch: u64,
+    ) {
+        self.yielded = true;
+        self.yielded_bytes = yielded_bytes;
+        self.yielded_bank_slots = yielded_bank_slots;
+        self.restore_bank_reclaim_bytes = 0;
+        self.yielded_at_steps = decode_steps;
+        self.yielded_host_tier_epoch = host_tier_epoch;
+        self.pending_restore_at_idle = false;
+        match kind {
+            RuntimeYieldKind::Pressure { next_reprobe_at_steps } => {
+                self.pressure_yielded = true;
+                self.next_reprobe_at_steps = next_reprobe_at_steps;
+                self.counterfactual = None;
+            }
+            RuntimeYieldKind::SustainedPlain { next_reprobe_at_steps } => {
+                self.pressure_yielded = false;
+                self.next_reprobe_at_steps = next_reprobe_at_steps;
+                self.counterfactual = None;
+            }
+            RuntimeYieldKind::Counterfactual(trial) => {
+                self.pressure_yielded = false;
+                self.counterfactual = Some(trial);
+            }
+        }
+    }
+
+    fn open_reprobe(
+        &mut self,
+        decode_steps: u64,
+        restore_bank_reclaim_bytes: u64,
+        counterfactual_revert: bool,
+    ) {
+        self.yielded = false;
+        self.pressure_yielded = false;
+        self.yielded_bytes = 0;
+        self.yielded_bank_slots = 0;
+        self.restore_bank_reclaim_bytes = restore_bank_reclaim_bytes;
+        self.pending_restore_at_idle = false;
+        self.reprobe_opened_at_steps = decode_steps;
+        if !counterfactual_revert {
+            self.backoff = self.backoff.saturating_add(1).min(3);
+        }
     }
 }
 
@@ -3193,23 +3264,25 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let after = self.resources.ledgers().device().estimate().held_now();
         let freed_bytes = before.saturating_sub(after).max(expected_bytes);
         let decode_steps = self.served.borrow().decode_steps;
-        let host_tier_epoch = self
+        let (yielded_bank_slots, host_tier_epoch) = self
             .family
             .expert_bank()
-            .map_or(0, |bank| bank.host_tier_regime_epoch());
+            .map_or((0, 0), |bank| (bank.slots(), bank.host_tier_regime_epoch()));
         let interval =
             (RUNTIME_YIELD_REPROBE_BASE_STEPS << self.drafter_yield.backoff.min(3)).min(4096);
-        self.drafter_yield.yielded = true;
-        self.drafter_yield.pressure_yielded = true;
-        self.drafter_yield.yielded_bytes = freed_bytes;
-        self.drafter_yield.yielded_at_steps = decode_steps;
-        self.drafter_yield.yielded_host_tier_epoch = host_tier_epoch;
-        self.drafter_yield.pending_restore_at_idle = false;
-        self.drafter_yield.next_reprobe_at_steps = decode_steps.saturating_add(interval);
-        self.drafter_yield.counterfactual = None;
+        self.drafter_yield.enter_yield(
+            RuntimeYieldKind::Pressure {
+                next_reprobe_at_steps: decode_steps.saturating_add(interval),
+            },
+            freed_bytes,
+            yielded_bank_slots,
+            decode_steps,
+            host_tier_epoch,
+        );
         tracing::info!(
             reason,
             freed_bytes,
+            yielded_bank_slots,
             held_before = before,
             held_after = after,
             decode_steps,
@@ -3264,13 +3337,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             return Ok(false);
         }
         let (current_slots, structural_epoch, host_tier_epoch, cover_reading, partial_bank) =
-            match self.family.expert_bank().zip(self.expert_bank_plan()) {
-                Some((bank, plan)) => (
+            match self.family.expert_bank() {
+                Some(bank) => (
                     bank.slots(),
                     bank.structural_regime_epoch(),
                     bank.host_tier_regime_epoch(),
                     bank.cover().reading,
-                    !bank.all_whole_published() && !plan.whole_at(bank.slots()),
+                    !self.is_bank_whole_resident(bank),
                 ),
                 None => (0, 0, 0, false, false),
             };
@@ -3394,12 +3467,26 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 // regime decision, empirically proven verify passes
                 // (`>= MIN_VERIFY_SAMPLES`), and no verify re-probe or
                 // `FrontEntry::Verify` -> `Operation::Head` re-anchor in flight.
+                // Mid-request (where unloading is irreversible until idle
+                // because `maybe_open_drafter_reprobe_at_idle()` requires
+                // `self.requests.is_empty()`), also require at least one
+                // confirmed slow `plain_reprobe` (`plain_reprobe_interval >
+                // PLAIN_REPROBE_INTERVAL`, i.e. `plain_reprobe_backoff >= 1`)
+                // so a transient 32-step dip after active drafting never kills
+                // MTP before `TwoRowPricing` gets a live `Verify(1)` re-probe
+                // at `PLAIN_REPROBE_INTERVAL` (64).
                 let plain_regime = matches!(front_regime.pass, magnitude_cost_model::Form::Front(0));
                 let verify_proven =
                     measured.verify_samples.iter().sum::<u64>() >= crate::experts::MIN_VERIFY_SAMPLES;
                 let mid_verify_transition = measured.plain_reprobe_due()
                     || self.verify_turns.is_open_for(|id| self.requests.contains_key(id));
-                let plain_streak = if plain_regime && verify_proven && !mid_verify_transition {
+                let reprobe_confirmed_if_serving = self.requests.is_empty()
+                    || measured.plain_reprobe_interval > crate::experts::PLAIN_REPROBE_INTERVAL;
+                let plain_streak = if plain_regime
+                    && verify_proven
+                    && !mid_verify_transition
+                    && reprobe_confirmed_if_serving
+                {
                     measured.plain_streak
                 } else {
                     0
@@ -3448,16 +3535,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             .expect("invariant violated: a bank plan charges every size within its ceiling")
                     };
                     let est = self.resources.ledgers().device().estimate();
-                    let hold_without = crate::experts::derived::slots_within(
-                        est.hold_room_with(0),
-                        (plan.floor(), current_slots),
-                        &|s| Ok::<_, std::convert::Infallible>(charge(s)),
-                    )
-                    .unwrap_or_else(|never| match never {});
+                    let baseline_slots = Self::bank_slots_in_release(&est, plan, current_slots, 0, 0, false);
                     let slots_with_yield = self.bank_slots_after_drafter_yield(plan, current_slots, freed_bytes);
-                    let net_gained_bytes = charge(slots_with_yield).saturating_sub(charge(hold_without));
-                    plan.whole_at(slots_with_yield)
-                        || (slots_with_yield > hold_without && net_gained_bytes.saturating_mul(2) >= freed_bytes)
+                    let net_gained_bytes = charge(slots_with_yield).saturating_sub(charge(baseline_slots));
+                    freed_bytes > 0
+                        && ((plan.whole_at(slots_with_yield) && !plan.whole_at(baseline_slots))
+                            || (slots_with_yield > baseline_slots
+                                && net_gained_bytes.saturating_mul(2) >= freed_bytes))
                 }
             } else {
                 // On a resident (`Whole`) MoE or dense model there is no
@@ -3469,24 +3553,37 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 // pressure).
                 self.requests.is_empty()
             };
-            if should_yield && self.yield_drafter_for_bank(bindings)? {
-                let interval = (RUNTIME_YIELD_REPROBE_BASE_STEPS << self.drafter_yield.backoff.min(3)).min(4096);
-                self.drafter_yield.yielded = true;
-                self.drafter_yield.pressure_yielded = false;
-                self.drafter_yield.yielded_at_steps = decode_steps;
-                self.drafter_yield.yielded_host_tier_epoch = host_tier_epoch;
-                self.drafter_yield.pending_restore_at_idle = false;
-                self.drafter_yield.next_reprobe_at_steps = decode_steps.saturating_add(interval);
-                self.drafter_yield.counterfactual = None;
-                tracing::info!(
-                    plain_streak = signal.plain_streak,
-                    partial_bank,
-                    slots = current_slots,
-                    freed_bytes,
-                    next_reprobe_at_steps = self.drafter_yield.next_reprobe_at_steps,
-                    "runtime-yielded drafter after sustained plain decode"
-                );
-                return Ok(true);
+            if should_yield {
+                let device_store = self.resources.ledgers().device().store();
+                let expected_bytes = self
+                    .head_component
+                    .resident_device_bytes(&device_store)
+                    .max(freed_bytes);
+                let before = self.resources.ledgers().device().estimate().held_now();
+                if self.yield_drafter_for_bank(bindings)? {
+                    let after = self.resources.ledgers().device().estimate().held_now();
+                    let yielded_bytes = before.saturating_sub(after).max(expected_bytes);
+                    let interval =
+                        (RUNTIME_YIELD_REPROBE_BASE_STEPS << self.drafter_yield.backoff.min(3)).min(4096);
+                    self.drafter_yield.enter_yield(
+                        RuntimeYieldKind::SustainedPlain {
+                            next_reprobe_at_steps: decode_steps.saturating_add(interval),
+                        },
+                        yielded_bytes,
+                        current_slots,
+                        decode_steps,
+                        host_tier_epoch,
+                    );
+                    tracing::info!(
+                        plain_streak = signal.plain_streak,
+                        partial_bank,
+                        slots = current_slots,
+                        freed_bytes = yielded_bytes,
+                        next_reprobe_at_steps = self.drafter_yield.next_reprobe_at_steps,
+                        "runtime-yielded drafter after sustained plain decode"
+                    );
+                    return Ok(true);
+                }
             }
             return Ok(false);
         }
@@ -3502,8 +3599,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             if let Some(draft_tps) = signal.draft_tps.filter(|&r| r.is_finite() && r > 0.0) {
                 let draft_bytes = self.head_component.own_bytes().unwrap_or(0);
                 if draft_bytes > 0 {
+                    let est = self.resources.ledgers().device().estimate();
+                    let baseline_slots = Self::bank_slots_in_release(&est, plan, current_slots, 0, 0, false);
                     let s_without = self.bank_slots_after_drafter_yield(plan, current_slots, draft_bytes);
-                    if s_without > current_slots {
+                    if s_without > baseline_slots.max(current_slots) {
                         let host_slots = if plan.tiered() { bank.host_slots() } else { 0 };
                         let held_with = plan.held_slots_runtime(current_slots, host_slots);
                         let held_without = plan.held_slots_runtime(s_without, host_slots);
@@ -3521,23 +3620,32 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                 t_model_without,
                                 self.drafter_yield.counterfactual_rejected,
                             ) {
+                                let device_store = self.resources.ledgers().device().store();
+                                let expected_bytes = self
+                                    .head_component
+                                    .resident_device_bytes(&device_store)
+                                    .max(draft_bytes);
+                                let before = self.resources.ledgers().device().estimate().held_now();
                                 if self.yield_drafter_for_bank(bindings)? {
-                                    self.drafter_yield.yielded = true;
-                                    self.drafter_yield.pressure_yielded = false;
-                                    self.drafter_yield.yielded_at_steps = decode_steps;
-                                    self.drafter_yield.yielded_host_tier_epoch = host_tier_epoch;
-                                    self.drafter_yield.pending_restore_at_idle = false;
-                                    self.drafter_yield.counterfactual = Some(CounterfactualTrial {
-                                        baseline_draft_tps: draft_tps,
-                                        slots_before: current_slots,
-                                        target_slots: s_without,
-                                        plain_samples: 0,
-                                        plain_seconds_sum: 0.0,
-                                    });
+                                    let after = self.resources.ledgers().device().estimate().held_now();
+                                    let yielded_bytes = before.saturating_sub(after).max(expected_bytes);
+                                    self.drafter_yield.enter_yield(
+                                        RuntimeYieldKind::Counterfactual(CounterfactualTrial {
+                                            baseline_draft_tps: draft_tps,
+                                            slots_before: current_slots,
+                                            target_slots: s_without,
+                                            plain_samples: 0,
+                                            plain_seconds_sum: 0.0,
+                                        }),
+                                        yielded_bytes,
+                                        current_slots,
+                                        decode_steps,
+                                        host_tier_epoch,
+                                    );
                                     tracing::info!(
                                         slots_before = current_slots,
                                         target_slots = s_without,
-                                        draft_bytes,
+                                        draft_bytes = yielded_bytes,
                                         draft_tps,
                                         pred_plain_tps,
                                         "runtime-yielded drafter for memory-rent counterfactual trial"
@@ -3554,42 +3662,288 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         Ok(false)
     }
 
-    /// Reachable expert-bank slot count if the drafter yields `freed_bytes`.
-    /// When the bank ceiling is `Whole` (`plan.whole_at(plan.ceiling)`), also
-    /// credits releasable `GraphSlots` and `Prefix` coalition room that yields
-    /// to cross the `Streamed -> Resident` cliff once the drafter steps aside.
+    /// Reachable expert-bank slot count under counterfactual release of
+    /// `released_committed` committed bytes and `reclaimed_cache` non-bank
+    /// cache bytes, spanning both hold-deficit relief (`[floor, current]`) and
+    /// gated growth (`[current, ceiling]`).
+    fn bank_slots_in_release(
+        est: &crate::memory::ledger::Estimate,
+        plan: &crate::planning::ExpertBankPlan,
+        current_slots: u64,
+        released_committed: u64,
+        reclaimed_cache: u64,
+        evicts_graph_slots: bool,
+    ) -> u64 {
+        let charge = |slots| {
+            plan.resident_charge(slots)
+                .expect("invariant violated: a bank plan charges every size within its ceiling")
+        };
+        let floor = plan.floor();
+        let current = current_slots.max(floor);
+        let hold_slots = crate::experts::derived::slots_within(
+            est.hold_room_after_release(released_committed, reclaimed_cache),
+            (floor, current),
+            &|s| Ok::<_, std::convert::Infallible>(charge(s)),
+        )
+        .unwrap_or_else(|never| match never {});
+        let grow_room = est.bank_growth_room_after_release(
+            released_committed,
+            reclaimed_cache,
+            evicts_graph_slots,
+            plan.prefill_idle_class_bytes,
+        );
+        if hold_slots >= current && grow_room > 0 {
+            crate::experts::derived::slots_within(
+                grow_room,
+                (current, plan.ceiling),
+                &|s| Ok::<_, std::convert::Infallible>(charge(s)),
+            )
+            .unwrap_or_else(|never| match never {})
+        } else {
+            hold_slots
+        }
+    }
+
+    /// Reachable expert-bank slot count if the drafter yields `freed_bytes`
+    /// (splitting `freed_bytes` across `CacheKind::Drafter` when idle and
+    /// `committed` when bound).
+    ///
+    /// Never hallucinates slot growth past [`Estimate::bank_growth_room_after_release`]
+    /// when the store is over ceiling or `!admits_growth()`. When the bank
+    /// ceiling is `Whole` (`plan.whole_at(plan.ceiling)`) and the drafter alone
+    /// does not reach `Whole`, credits releasable `GraphSlots`/`Prefix`
+    /// coalition room ONLY when those caches actually yield (`requests.is_empty()`
+    /// or `*_yields_to_bank()`), the coalition crosses `Whole`, and the same
+    /// caches without the drafter do NOT already cross `Whole`.
     fn bank_slots_after_drafter_yield(
         &self,
         plan: &crate::planning::ExpertBankPlan,
         current_slots: u64,
         freed_bytes: u64,
     ) -> u64 {
-        let charge = |slots| {
-            plan.resident_charge(slots)
-                .expect("invariant violated: a bank plan charges every size within its ceiling")
+        let est = self.resources.ledgers().device().estimate();
+        if freed_bytes == 0 {
+            return Self::bank_slots_in_release(&est, plan, current_slots, 0, 0, false);
+        }
+        let drafter_cache = freed_bytes.min(est.cache_of(CacheKind::Drafter));
+        let drafter_committed = freed_bytes.saturating_sub(drafter_cache);
+        let direct = Self::bank_slots_in_release(
+            &est,
+            plan,
+            current_slots,
+            drafter_committed,
+            drafter_cache,
+            false,
+        );
+        if plan.whole_at(plan.ceiling) && !plan.whole_at(direct) {
+            let releasable_gs = if self.requests.is_empty() || est.graph_slots_yield_to_bank() {
+                self.idle_class.bytes().min(est.cache_of(CacheKind::GraphSlots))
+            } else {
+                0
+            };
+            let releasable_prefix = if self.requests.is_empty() || est.prefix_yields_to_bank() {
+                est.releasable_prefix()
+                    .saturating_add(est.prefix_unlocked_spare())
+            } else {
+                0
+            };
+            let coalition_cache = releasable_gs.saturating_add(releasable_prefix);
+            if coalition_cache > 0 {
+                let coalition_without = Self::bank_slots_in_release(
+                    &est,
+                    plan,
+                    current_slots,
+                    0,
+                    coalition_cache,
+                    releasable_gs > 0,
+                );
+                if !plan.whole_at(coalition_without) {
+                    let coalition_with = Self::bank_slots_in_release(
+                        &est,
+                        plan,
+                        current_slots,
+                        drafter_committed,
+                        drafter_cache.saturating_add(coalition_cache),
+                        releasable_gs > 0,
+                    );
+                    if plan.whole_at(coalition_with) {
+                        return coalition_with;
+                    }
+                }
+            }
+        }
+        direct
+    }
+
+    /// Device VRAM footprint required to restore the runtime-yielded drafter.
+    fn drafter_restore_bytes(&self) -> u64 {
+        self.head_component
+            .own_bytes()
+            .unwrap_or(0)
+            .max(self.drafter_yield.yielded_bytes)
+    }
+
+    /// Additional device prefill-arena headroom still needed beyond any
+    /// currently held `IdleClass` or open `GroupClass` device claims.
+    fn extra_prefill_reserve(&self) -> u64 {
+        let prefill_reserve = self
+            .expert_bank_plan()
+            .map_or(0, |plan| plan.prefill_idle_class_bytes);
+        if prefill_reserve == 0 {
+            return 0;
+        }
+        let device_store = self.resources.ledgers().device().store();
+        let group_bytes: u64 = self.group_class.as_ref().map_or(0, |class| {
+            class
+                .claims
+                .iter()
+                .chain(&class.idle)
+                .filter(|claim| claim.store() == device_store)
+                .map(crate::memory::ledger::Claim::bytes)
+                .sum()
+        });
+        let held_prefill = self.idle_class.bytes().saturating_add(group_bytes);
+        prefill_reserve.saturating_sub(held_prefill)
+    }
+
+    /// Reclaimable elastic partial-bank bytes above the bank's floor once the
+    /// partial bank has grown strictly past `yielded_bank_slots` (proving the
+    /// pressure event cleared and elastic bank growth expanded into the freed
+    /// headroom), capped at `max_reclaim` (typically
+    /// `drafter_bytes + extra_prefill_reserve`).
+    ///
+    /// Crediting elastic slots above `floor` (rather than only slots above
+    /// `yielded_bank_slots`) up to `drafter_bytes + extra_prefill_reserve`
+    /// handles both:
+    /// - discrete GPUs where the elastic partial bank fills all headroom up to
+    ///   `bank_hold_ceiling`, absorbing both the yielded drafter footprint and
+    ///   any unallocated `extra_prefill_reserve()`, and
+    /// - transient over-ceiling pressure spikes where yield happened with
+    ///   `held_before > bank_hold_ceiling`, capping post-yield bank growth
+    ///   below `drafter_bytes + extra_prefill_reserve` even though pressure
+    ///   cleared and the partial bank holds ample elastic slots above `floor`.
+    ///
+    /// Capping at `drafter_bytes + extra_prefill_reserve` preserves zero
+    /// oscillation under standing non-bank pressure: whenever
+    /// `held_now - cheap_non_bank > limit`, `(held_now - cheap - R) + drafter_bytes
+    /// > limit - extra_prefill_reserve` for every
+    /// `R <= drafter_bytes + extra_prefill_reserve`.
+    ///
+    /// Returns `0` for unbanked loads, `Whole` (`RunStage::Resident`) banks
+    /// (never smash `Whole` back to `Partial`), or banks that have not grown
+    /// above `yielded_bank_slots`.
+    fn elastic_bank_growth_since_yield(&self, max_reclaim: u64) -> u64 {
+        if max_reclaim == 0 {
+            return 0;
+        }
+        let Some(bank) = self.family.expert_bank() else {
+            return 0;
+        };
+        if self.is_bank_whole_resident(bank) {
+            return 0;
+        }
+        let current_slots = bank.slots();
+        let elastic_above_floor = match self.expert_bank_plan() {
+            Some(plan) => {
+                let floor = plan.floor();
+                let current = current_slots.min(plan.ceiling);
+                let base = self
+                    .drafter_yield
+                    .yielded_bank_slots
+                    .max(floor)
+                    .min(plan.ceiling);
+                if current <= base {
+                    return 0;
+                }
+                let charge = |slots| {
+                    plan.resident_charge(slots)
+                        .expect("invariant violated: a bank plan charges every size within its ceiling")
+                };
+                charge(current).saturating_sub(charge(floor))
+            }
+            None => {
+                let Ok(targets) = bank.targets() else {
+                    return 0;
+                };
+                let Some(target) = targets
+                    .into_iter()
+                    .find(|t| t.holding == BankHolding::Experts)
+                else {
+                    return 0;
+                };
+                let floor = target.shape.floor_slots();
+                let ceiling = target.shape.saturation_slots();
+                let current = current_slots.min(ceiling);
+                let base = self
+                    .drafter_yield
+                    .yielded_bank_slots
+                    .max(floor)
+                    .min(ceiling);
+                if current <= base {
+                    return 0;
+                }
+                (target.charge)(current).saturating_sub((target.charge)(floor))
+            }
         };
         let est = self.resources.ledgers().device().estimate();
-        let room_with_yield = if plan.whole_at(plan.ceiling) {
-            let releasable_gs = self.idle_class.bytes().min(est.cache_of(CacheKind::GraphSlots));
-            let releasable_prefix = est
-                .releasable_prefix()
-                .saturating_add(est.prefix_unlocked_spare());
-            est.bank_growth_room(
-                freed_bytes
-                    .saturating_add(releasable_gs)
-                    .saturating_add(releasable_prefix),
-                releasable_gs > 0,
-                plan.prefill_idle_class_bytes,
-            )
-        } else {
-            est.bank_growth_room(freed_bytes, false, plan.prefill_idle_class_bytes)
+        elastic_above_floor
+            .min(est.cache_of(CacheKind::Bank))
+            .min(max_reclaim)
+    }
+
+    /// Before `try_bind_component(ReservationLane::Head)` calls `claim_growth`,
+    /// synchronously reclaim up to `restore_bank_reclaim_bytes` from cheap
+    /// caches (`Spare`, `Table`) and the partial expert bank (`Bank`) whenever
+    /// restoring the drafter would otherwise push holdings past the device hold
+    /// limit (`min(bank_hold_ceiling, cap) - extra_prefill_reserve`).
+    ///
+    /// Without this bank-first step, `claim_growth` reclaims in ascending
+    /// `Value` order — where a warm partial `Bank` often outvalues `GraphSlots`
+    /// (`IdleClass`) and `Prefix` — either evicting `GraphSlots`/`Prefix`
+    /// instead of shrinking back the bank slots that grew into the yielded
+    /// drafter's footprint, or leaving `held_now > bank_hold_ceiling` so the
+    /// next flight boundary immediately re-fires `reclaim_over_bank_ceiling`.
+    pub(super) fn reclaim_bank_growth_for_drafter_restore(&mut self, need: u64) {
+        let budget = self.drafter_yield.restore_bank_reclaim_bytes;
+        if budget == 0 || need == 0 {
+            return;
+        }
+        let Some(bank) = self.family.expert_bank() else {
+            self.drafter_yield.clear_restore_bank_reclaim();
+            return;
         };
-        crate::experts::derived::slots_within(
-            freed_bytes.max(room_with_yield),
-            (current_slots, plan.ceiling),
-            &|s| Ok::<_, std::convert::Infallible>(charge(s)),
-        )
-        .unwrap_or_else(|never| match never {})
+        if self.is_bank_whole_resident(bank) {
+            self.drafter_yield.clear_restore_bank_reclaim();
+            return;
+        }
+        let device = self.resources.ledgers().device();
+        let est = device.estimate();
+        let ceiling = est.bank_hold_ceiling();
+        let limit = est.cap().map_or(ceiling, |cap| ceiling.min(cap));
+        let target_limit = limit.saturating_sub(self.extra_prefill_reserve());
+        let reclaim_need = est
+            .held_now()
+            .max(est.physical_resident())
+            .saturating_add(need)
+            .saturating_sub(target_limit);
+        let to_reclaim = reclaim_need.min(budget);
+        if to_reclaim == 0 {
+            return;
+        }
+        let reclaimed = device.reclaim_kinds(
+            to_reclaim,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |ck| matches!(ck, CacheKind::Spare | CacheKind::Table | CacheKind::Bank),
+        );
+        self.drafter_yield.restore_bank_reclaim_bytes = budget.saturating_sub(reclaimed);
+        tracing::info!(
+            need,
+            reclaim_need,
+            budget,
+            reclaimed,
+            remaining_budget = self.drafter_yield.restore_bank_reclaim_bytes,
+            "reclaimed elastic partial-bank growth before restoring drafter"
+        );
     }
 
     /// Whether restoring the yielded drafter's device footprint fits within
@@ -3598,13 +3952,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// `Spare`, `GraphSlots`, and releasable `Prefix`) without shrinking the
     /// `Whole` bank back to `Partial` SSD streaming.
     fn drafter_fits_beside_whole_bank(&self) -> bool {
-        let drafter_bytes = self.head_component.own_bytes().unwrap_or(0);
+        let drafter_bytes = self.drafter_restore_bytes();
         if drafter_bytes == 0 {
             return true;
         }
-        let Some(plan) = self.expert_bank_plan() else {
-            return true;
-        };
+        let prefill_reserve = self
+            .expert_bank_plan()
+            .map_or(0, |plan| plan.prefill_idle_class_bytes);
         let est = self.resources.ledgers().device().estimate();
         if est.bank_reserve_excess() > 0 {
             return false;
@@ -3620,20 +3974,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             .held_now()
             .saturating_sub(releasable)
             .saturating_add(drafter_bytes);
-        needed_after <= limit.saturating_sub(plan.prefill_idle_class_bytes)
+        needed_after <= limit.saturating_sub(prefill_reserve)
     }
 
     /// Whether restoring a pressure-yielded drafter's device footprint fits
     /// within the device store's hold limit (`min(bank_hold_ceiling, cap)` for
     /// banked loads, or `min(budget, cap)` for unbanked loads) WITHOUT
     /// detaching warm `IdleClass` (`CacheKind::GraphSlots`) or evicting
-    /// retained `CacheKind::Prefix`.
+    /// retained `CacheKind::Prefix`, while crediting elastic partial-bank
+    /// growth that expanded into the yielded drafter's footprint.
     fn drafter_fits_without_pressure(&self) -> bool {
-        let drafter_bytes = self
-            .head_component
-            .own_bytes()
-            .unwrap_or(0)
-            .max(self.drafter_yield.yielded_bytes);
+        let drafter_bytes = self.drafter_restore_bytes();
         if drafter_bytes == 0 {
             return true;
         }
@@ -3647,18 +3998,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             est.budget()
         };
         let limit = est.cap().map_or(base_ceiling, |cap| base_ceiling.min(cap));
+        let extra_prefill = self.extra_prefill_reserve();
+        let max_bank_reclaim = drafter_bytes.saturating_add(extra_prefill);
         let cheap_releasable = est
             .releasable_spare()
-            .saturating_add(est.cache_of(CacheKind::Table));
+            .saturating_add(est.cache_of(CacheKind::Table))
+            .saturating_add(self.elastic_bank_growth_since_yield(max_bank_reclaim));
         let needed_after = est
             .held_now()
             .saturating_sub(cheap_releasable)
             .saturating_add(drafter_bytes);
-        let prefill_reserve = self
-            .expert_bank_plan()
-            .map_or(0, |plan| plan.prefill_idle_class_bytes);
-        let extra_prefill_reserve = prefill_reserve.saturating_sub(self.idle_class.bytes());
-        needed_after <= limit.saturating_sub(extra_prefill_reserve)
+        needed_after <= limit.saturating_sub(extra_prefill)
     }
 
     /// Open a pending runtime-yield restore or backed-off re-probe window at
@@ -3699,17 +4049,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 return;
             }
         }
-        self.drafter_yield.yielded = false;
-        self.drafter_yield.pressure_yielded = false;
-        self.drafter_yield.yielded_bytes = 0;
-        self.drafter_yield.pending_restore_at_idle = false;
-        self.drafter_yield.reprobe_opened_at_steps = decode_steps;
-        if !counterfactual_revert {
-            self.drafter_yield.backoff = self.drafter_yield.backoff.saturating_add(1).min(3);
-        }
+        let restore_bank_reclaim = self.elastic_bank_growth_since_yield(
+            self.drafter_restore_bytes()
+                .saturating_add(self.extra_prefill_reserve()),
+        );
+        self.drafter_yield
+            .open_reprobe(decode_steps, restore_bank_reclaim, counterfactual_revert);
         tracing::info!(
             decode_steps,
             current_slots,
+            restore_bank_reclaim,
             forced_restore = counterfactual_revert,
             backoff = self.drafter_yield.backoff,
             "runtime drafter yield re-probe window opened at idle"
