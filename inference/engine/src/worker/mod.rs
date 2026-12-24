@@ -118,6 +118,7 @@ pub(crate) fn run_worker_with_tokenizer(
 /// worker on a `Load`'s manifest, only prepare a `Prepare`'s, or only
 /// measure the machine for a `Measure`.
 pub fn serve_worker(transport: impl WorkerTransport) -> Served {
+    register_abort_quiescence();
     let (mut receiver, mut sender) = transport.split();
     let worker = EngineBuild::current();
     let host = match receiver.receive() {
@@ -190,6 +191,21 @@ impl Served {
             None => std::process::exit(code),
         }
     }
+}
+
+/// Abort any in-flight streamed-MoE host waits and quiesce active GPU command
+/// queues so neither `libc::_exit` nor a fatal panic/watchdog abort leaves a
+/// committed Metal command buffer running on Apple Silicon (AGX).
+fn quiesce_for_process_exit() {
+    magnitude_executor::abort_for_process_exit();
+    seismic::quiesce_for_process_exit();
+}
+
+/// Register [`quiesce_for_process_exit`] as the process's single bounded
+/// before-abort hook so fatal host-thread panics and watchdog trips drain AGX
+/// cleanly before `std::process::abort()`.
+fn register_abort_quiescence() {
+    seismic::threads::set_before_abort(quiesce_for_process_exit);
 }
 
 /// End this process with `code` at once, without dropping the device it
@@ -282,6 +298,7 @@ fn serve(
     sender: Box<dyn MessageSender<WorkerMessage>>,
     shared_tokenizer: Option<Arc<ByteBpeTokenizer>>,
 ) -> Served {
+    register_abort_quiescence();
     let outbound: Outbound = Arc::new(Mutex::new(sender));
     let hello = WorkerMessage::Hello {
         build: EngineBuild::current(),
@@ -364,6 +381,7 @@ fn build_single_execution_owner(
     pricing: crate::execution::LoadPricing,
     wakes: WorkerWakeHandle<UnloadCause>,
     owner_census: Arc<execution::CensusWatch>,
+    owner_statuses: Arc<execution::StatusTable>,
 ) -> Result<(Box<dyn Driven<Stopped = UnloadCause>>, ExecutionReady), LoadError> {
     let prepared_method = domain.execution_method();
     let model = manifest.model.capped_to_execution_method(prepared_method);
@@ -414,8 +432,13 @@ fn build_single_execution_owner(
         census,
     };
     Ok((
-        Box::new(ExecutionOwner::new(owner, method, pricing, owner_census))
-            as Box<dyn Driven<Stopped = UnloadCause>>,
+        Box::new(ExecutionOwner::new(
+            owner,
+            method,
+            pricing,
+            owner_census,
+            owner_statuses,
+        )) as Box<dyn Driven<Stopped = UnloadCause>>,
         ready,
     ))
 }
@@ -430,6 +453,7 @@ fn load_mesh_worker(
     unprepared: UnpreparedUnits,
     wakes: WorkerWakeHandle<UnloadCause>,
     owner_census: Arc<execution::CensusWatch>,
+    owner_statuses: Arc<execution::StatusTable>,
 ) -> Result<Option<(Box<dyn Driven<Stopped = UnloadCause>>, ExecutionReady)>, LoadError> {
     let loaded = match crate::execution::load_mesh_domain_in(
         catalog,
@@ -469,6 +493,7 @@ fn load_mesh_worker(
                 pricing,
                 wakes,
                 owner_census,
+                owner_statuses,
             )?))
         }
         crate::execution::MeshRuntime::Sharded(sharded) => {
@@ -554,6 +579,7 @@ fn load_mesh_worker(
                 Arc::new(wakes) as Arc<dyn Wakes>,
                 state_bytes,
                 retention_entries,
+                owner_statuses,
             )
             .with_pricings(loaded.sharded_pricings);
             Ok(Some((
@@ -604,6 +630,8 @@ fn load(
     let progress_outbound = outbound.clone();
     let census = Arc::new(execution::CensusWatch::default());
     let owner_census = census.clone();
+    let statuses = Arc::new(execution::StatusTable::default());
+    let owner_statuses = statuses.clone();
     let factory = move |wakes: WorkerWakeHandle<UnloadCause>| -> Result<
         (Box<dyn Driven<Stopped = UnloadCause>>, ExecutionReady),
         Stopped,
@@ -626,6 +654,7 @@ fn load(
                         unprepared,
                         wakes,
                         owner_census,
+                        owner_statuses,
                     )? {
                         Some(loaded) => Ok(loaded),
                         None => Err(Stopped::Unprepared),
@@ -674,6 +703,7 @@ fn load(
             built.pricing,
             wakes,
             owner_census,
+            owner_statuses,
         )?)
     };
     let host = move || -> Result<(GenerationBinding, ChatIdentity), Stopped> {
@@ -753,6 +783,7 @@ fn load(
             binding,
             definition: session_definition,
             census,
+            statuses,
         },
         ready,
     ))))

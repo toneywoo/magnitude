@@ -1091,6 +1091,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     epsilon.f32(),
                     true,
                     weights,
+                    constants,
                 )?;
                 let inject = site.inject.ok_or("a sublayer's mix site without inject values")?;
                 Ok(SublayerRead {
@@ -1300,7 +1301,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     planned,
                     scope,
                     (topology, numbers),
-                    (form, true),
+                    (form, true, entries.fuses_indexer_query()),
                     None,
                     (&mut *weights, &mut *constants),
                 )?;

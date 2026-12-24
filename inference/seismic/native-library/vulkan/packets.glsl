@@ -260,7 +260,8 @@
 // and its words (`GRIDS_WORDS_<ID>`, `CODEBOOKS_WORDS_<ID>`; the id of the
 // table a slot does not read is 0, of no words).
 #define PACKETS_DETAIL_TABLE_KEY(AXES) ((AXES(SEISMIC_AXIS_FORM) == SEISMIC_FORM_ROWS \
-    && AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_GRID) * AXES(SEISMIC_AXIS_CODES_GRID) \
+    && (AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_GRID || AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TRELLIS)) \
+    * AXES(SEISMIC_AXIS_CODES_GRID) \
     + (AXES(SEISMIC_AXIS_FORM) == SEISMIC_FORM_ROWS && AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE) \
     * (64 + AXES(SEISMIC_AXIS_CODES_TABLE)))
 #define PACKETS_DETAIL_TABLE_WORDS_OF(AXES) (PACKETS_DETAIL_CAT(GRIDS_WORDS_, AXES(SEISMIC_AXIS_CODES_GRID)) \
@@ -627,6 +628,13 @@ struct packets_packet {
 #if PACKETS_DETAIL_SOME(PACKETS_DETAIL_HIGH_PLANE)
     uvec2 high;      // the high plane's codes: one bit in .x, two in .xy; the grid entries' rest in .x
 #endif
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+    uvec4 trellis_carry; // Elastic trellis 10-bit carry-in state per plane
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 4)
+    uvec4 trellis_res;   // Zero-LUT Chunk 1 residual codes (`el6`/`el8`: 16 B 4-bit in .xyzw)
+    float trellis_rel_scale; // Relative residual scale `UE4M3(s_lo_rel) / 16`
+#endif
+#endif
     float scale0;    // the scales of the packet's (one or two) coefficient groups
 #if PACKETS_DETAIL_SOME(PACKETS_DETAIL_TWO_SCALES)
     float scale1;
@@ -887,6 +895,12 @@ vec4 packets_detail_interpret(const int kind, uint bytes, const bool centred, co
     && AXES(SEISMIC_AXIS_CODES_GRID_SIGNS) == SEISMIC_GRID_SIGNS_NONE)
 #define PACKETS_DETAIL_GRID_DELTA(AXES) (PACKETS_DETAIL_GRID_OF(AXES) && AXES(SEISMIC_AXIS_CODES_GRID_DELTA) != 0)
 
+// Component select on a Function-storage `uvec4` without dynamic `OpAccessChain`
+// (Windows `AMD_PROPRIETARY` LLPC under `inline_calls = false`, Issue #716).
+// Expanded as a macro so 4-bit (`Q4_0`/`Q4_K`) and 24-bit grid (`IQ3_XXS`)
+// packet decoding pays zero extra call-depth overhead under `inline_calls = false`.
+#define PACKETS_DETAIL_UVEC4_AT(V, I) ((I) == 0u ? (V).x : ((I) == 1u ? (V).y : ((I) == 2u ? (V).z : (V).w)))
+
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_GRID)
 // The whole bytes (`LOW` bits) of entry `step` of a packet's four.
 uint packets_detail_grid_entry(const int kind, uvec4 entries, uint step) {
@@ -897,11 +911,12 @@ uint packets_detail_grid_entry(const int kind, uvec4 entries, uint step) {
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 24)
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_LOW_BITS) == 24) {
         const uint word = (3u * step) >> 2, shift = (24u * step) & 31u;
-        const uint spill = shift > 8u ? entries[word + 1u] << (32u - shift) : 0u;
-        return ((entries[word] >> shift) | spill) & 0xffffffu;
+        const uint next_word = word + 1u;
+        const uint spill = shift > 8u ? PACKETS_DETAIL_UVEC4_AT(entries, next_word) << (32u - shift) : 0u;
+        return ((PACKETS_DETAIL_UVEC4_AT(entries, word) >> shift) | spill) & 0xffffffu;
     }
 #endif
-    return (entries[step >> 1] >> (16u * (step & 1u))) & 0xffffu;
+    return ((step < 2u ? entries.x : entries.y) >> (16u * (step & 1u))) & 0xffffu;
 }
 
 // An entry's grid point (lanes 0..3 in x, 4..7 in y): one index of an
@@ -1043,6 +1058,68 @@ void packets_detail_grid_codes(uvec2 point, uint signs,
                            (((uvec4(signs) >> uvec4(0u, 2u, 4u, 6u)) & 1u) << 31));
     odd = uintBitsToFloat(floatBitsToUint(vec4(low.y, low.w, high.y, high.w)) ^
                           (((uvec4(signs) >> uvec4(1u, 3u, 5u, 7u)) & 1u) << 31));
+}
+#endif
+
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+// Branchless 4-bit sign mask expansion (bit j -> byte j = 0xff or 0x00, zero const LUT).
+uint packets_detail_trellis_sign_mask(uint sgn) {
+    return ((sgn * 0x00204081u) & 0x01010101u) * 0xffu;
+}
+
+uint packets_detail_trellis_lut(const int kind, uint index) {
+#if PACKETS_DETAIL_SLOT(PACKETS_DETAIL_W0_AXES, SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+    if (kind == PACKETS_W0)
+        return PACKETS_DETAIL_TABLE_WORD(PACKETS_DETAIL_W0_AXES, PACKETS_DETAIL_PLACE_0, index);
+#endif
+#if PACKETS_DETAIL_SLOT(PACKETS_DETAIL_W1_AXES, SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+    if (kind == PACKETS_W1)
+        return PACKETS_DETAIL_TABLE_WORD(PACKETS_DETAIL_W1_AXES, PACKETS_DETAIL_PLACE_1, index);
+#endif
+#if PACKETS_DETAIL_SLOT(PACKETS_DETAIL_W2_AXES, SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+    if (kind == PACKETS_W2)
+        return PACKETS_DETAIL_TABLE_WORD(PACKETS_DETAIL_W2_AXES, PACKETS_DETAIL_PLACE_2, index);
+#endif
+#if PACKETS_DETAIL_SLOT(PACKETS_DETAIL_W3_AXES, SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+    if (kind == PACKETS_W3)
+        return PACKETS_DETAIL_TABLE_WORD(PACKETS_DETAIL_W3_AXES, PACKETS_DETAIL_PLACE_3, index);
+#endif
+#if PACKETS_DETAIL_SLOT(PACKETS_DETAIL_W4_AXES, SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+    if (kind == PACKETS_W4)
+        return PACKETS_DETAIL_TABLE_WORD(PACKETS_DETAIL_W4_AXES, PACKETS_DETAIL_PLACE_4, index);
+#endif
+#if PACKETS_DETAIL_SLOT(PACKETS_DETAIL_W5_AXES, SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+    if (kind == PACKETS_W5)
+        return PACKETS_DETAIL_TABLE_WORD(PACKETS_DETAIL_W5_AXES, PACKETS_DETAIL_PLACE_5, index);
+#endif
+#if PACKETS_DETAIL_SLOT(PACKETS_DETAIL_W6_AXES, SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+    if (kind == PACKETS_W6)
+        return PACKETS_DETAIL_TABLE_WORD(PACKETS_DETAIL_W6_AXES, PACKETS_DETAIL_PLACE_6, index);
+#endif
+#if PACKETS_DETAIL_SLOT(PACKETS_DETAIL_W7_AXES, SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+    if (kind == PACKETS_W7)
+        return PACKETS_DETAIL_TABLE_WORD(PACKETS_DETAIL_W7_AXES, PACKETS_DETAIL_PLACE_7, index);
+#endif
+    return 0u;
+}
+
+uint packets_detail_trellis_quad(const int kind, packets_packet packet, uint q) {
+    const uint planes = uint(PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_LOW_BITS));
+    uint acc = 0u;
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        if (k < planes) {
+            const uint w = packet.low[k];
+            const uint c = packet.trellis_carry[k];
+            const uint raw = q < 3u
+                ? (((c << (4u + 4u * q)) | (w >> (28u - 4u * q))) & 0x3fffu)
+                : ((w >> (28u - 4u * q)) & 0x3fffu);
+            const uint b = packets_detail_trellis_lut(kind, raw & 0x3ffu);
+            const uint m = packets_detail_trellis_sign_mask(raw >> 10);
+            const uint pk = (b & ~m) | ((0x10101010u - b) & m);
+            acc = k == 0u ? pk : ((acc << 1) + pk);
+        }
+    }
+    return acc;
 }
 #endif
 
@@ -1270,6 +1347,13 @@ packets_packet packets_load(const int kind, uint64_t row, packets_rows16 geometr
 #if PACKETS_DETAIL_SOME(PACKETS_DETAIL_HIGH_PLANE)
     packet.high = uvec2(0u);
 #endif
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+    packet.trellis_carry = uvec4(0u);
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 4)
+    packet.trellis_res = uvec4(0u);
+    packet.trellis_rel_scale = 0.0;
+#endif
+#endif
     packet.scale0 = 0.0;
 #if PACKETS_DETAIL_SOME(PACKETS_DETAIL_TWO_SCALES)
     packet.scale1 = 0.0;
@@ -1304,6 +1388,79 @@ packets_packet packets_load(const int kind, uint64_t row, packets_rows16 geometr
     }
 #endif
 #if PACKETS_DETAIL_ANY_PACKED
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+    if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODES) == SEISMIC_CODES_TRELLIS) {
+        const uint planes = uint(PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_LOW_BITS));
+        const uint64_t codes = row + geometry.codes + uint64_t(4u * planes) * p;
+        if (planes == 1u) {
+            packet.low.x = element_u32_at(codes);
+        } else if (planes == 2u) {
+            packet.low.xy = element_uvec2_at(codes);
+        } else if (planes == 4u) {
+            packet.low = element_uvec4_at(codes);
+        } else {
+            packet.low.x = element_u32_at(codes);
+            packet.low.y = element_u32_at(codes + 4ul);
+            packet.low.z = element_u32_at(codes + 8ul);
+        }
+        if ((p & 7u) == 0u) {
+            const uint init_bytes = (10u * planes + 7u) / 8u;
+            const uint64_t init_at = row + geometry.scales + uint64_t((p >> 3) * init_bytes);
+            uint lo32 = 0u, hi32 = 0u;
+            [[unroll]] for (uint i = 0u; i < 5u; ++i) {
+                if (i < init_bytes) {
+                    const uint byte_val = element_u8_at(init_at + uint64_t(i));
+                    if (i < 4u)
+                        lo32 |= byte_val << (8u * i);
+                    else
+                        hi32 = byte_val;
+                }
+            }
+            packet.trellis_carry = uvec4(
+                lo32 & 0x3ffu,
+                (lo32 >> 10) & 0x3ffu,
+                (lo32 >> 20) & 0x3ffu,
+                ((lo32 >> 30) | (hi32 << 2)) & 0x3ffu);
+        } else {
+            const uint64_t prev = codes - uint64_t(4u * planes);
+            if (planes == 1u) {
+                packet.trellis_carry.x = element_u32_at(prev) & 0x3ffu;
+            } else if (planes == 2u) {
+                packet.trellis_carry.xy = element_uvec2_at(prev) & 0x3ffu;
+            } else if (planes == 4u) {
+                packet.trellis_carry = element_uvec4_at(prev) & 0x3ffu;
+            } else {
+                packet.trellis_carry.x = element_u32_at(prev) & 0x3ffu;
+                packet.trellis_carry.y = element_u32_at(prev + 4ul) & 0x3ffu;
+                packet.trellis_carry.z = element_u32_at(prev + 8ul) & 0x3ffu;
+            }
+        }
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 4)
+        const uint res_bits = uint(PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_HIGH_BITS));
+#if !defined(PACKETS_CONFIG_TRELLIS_COARSE)
+        if (res_bits == 2u) {
+            packet.trellis_res.xy = element_uvec2_at(row + geometry.high + 8ul * p);
+        } else if (res_bits == 4u) {
+            packet.trellis_res = element_uvec4_at(row + geometry.high + 16ul * p);
+        }
+#endif
+        if (res_bits != 0u) {
+            const uint two = element_u16_at(row + geometry.supers + 2ul * (p >> 3));
+            packet.scale0 = packets_detail_ue4m3(two & 0xffu);
+#if defined(PACKETS_CONFIG_TRELLIS_COARSE)
+            packet.trellis_rel_scale = 0.0;
+#else
+            packet.trellis_rel_scale = packets_detail_ue4m3(two >> 8u) * 0.0625;
+#endif
+        } else {
+            packets_detail_coefficients(kind, row, geometry, p, packet);
+        }
+#else
+        packets_detail_coefficients(kind, row, geometry, p, packet);
+#endif
+        return packet;
+    }
+#endif
     const uint low = uint(PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_LOW_BITS));
     const uint high = uint(PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_HIGH_BITS));
     // The packet's codes: 32 codes or 4 grid entries of `low` bits.
@@ -1392,7 +1549,7 @@ void packets_detail_high_codes(const int kind, packets_packet packet, uint step,
 #endif
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2)
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_HIGH_BITS) == 2)
-        packets_detail_split_high2((packet.high[step >> 1] >> (16u * (step & 1u))) & 0xffffu, he, ho);
+        packets_detail_split_high2(((step < 2u ? packet.high.x : packet.high.y) >> (16u * (step & 1u))) & 0xffffu, he, ho);
 #endif
     even |= he >> (4u - low);
     odd |= ho >> (4u - low);
@@ -1427,6 +1584,34 @@ void packets_detail_decode(const int kind, packets_packet packet, uint step, con
     }
 #endif
 #if PACKETS_DETAIL_ANY_PACKED
+#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_TRELLIS)
+    if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODES) == SEISMIC_CODES_TRELLIS) {
+        const float off = float(8388608 + PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODES_OFFSET));
+        const uint q0 = packets_detail_trellis_quad(kind, packet, 2u * step);
+        const uint q1 = packets_detail_trellis_quad(kind, packet, 2u * step + 1u);
+        const vec4 lo = uintBitsToFloat(((uvec4(q0) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu) | 0x4b000000u) - off;
+        const vec4 hi = uintBitsToFloat(((uvec4(q1) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu) | 0x4b000000u) - off;
+        even = vec4(lo.x, lo.z, hi.x, hi.z);
+        odd = vec4(lo.y, lo.w, hi.y, hi.w);
+#if !defined(PACKETS_CONFIG_TRELLIS_COARSE) && (PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 4))
+        const uint res_bits = uint(PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_HIGH_BITS));
+        if (res_bits == 2u) {
+            const uint r16 = (packet.trellis_res[step >> 1u] >> (16u * (step & 1u))) & 0xffffu;
+            const ivec4 ev_q = (ivec4((uvec4(r16) >> uvec4(0u, 4u, 8u, 12u)) & 3u) << 1) - 3;
+            const ivec4 od_q = (ivec4((uvec4(r16) >> uvec4(2u, 6u, 10u, 14u)) & 3u) << 1) - 3;
+            even = fma(vec4(ev_q), vec4(packet.trellis_rel_scale), even);
+            odd = fma(vec4(od_q), vec4(packet.trellis_rel_scale), odd);
+        } else if (res_bits == 4u) {
+            const uint r32 = packet.trellis_res[step];
+            const ivec4 ev_q = (ivec4((uvec4(r32) >> uvec4(0u, 8u, 16u, 24u)) & 15u) << 1) - 15;
+            const ivec4 od_q = (ivec4((uvec4(r32) >> uvec4(4u, 12u, 20u, 28u)) & 15u) << 1) - 15;
+            even = fma(vec4(ev_q), vec4(packet.trellis_rel_scale), even);
+            odd = fma(vec4(od_q), vec4(packet.trellis_rel_scale), odd);
+        }
+#endif
+        return;
+    }
+#endif
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODES, SEISMIC_CODES_GRID)
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODES) == SEISMIC_CODES_GRID) {
         const uint entry = PACKETS_DETAIL_GRID_WHOLE_ENTRY(kind, packet, step);
@@ -1450,9 +1635,9 @@ void packets_detail_decode(const int kind, packets_packet packet, uint step, con
 #if PACKETS_DETAIL_SOME(PACKETS_DETAIL_SECOND_WORD)
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_LOW_BITS) == 8) {
         const uvec4 words = step < 2u ? packet.low : packet.second;
-        const uint base = (step & 1u) * 2u;
-        const vec4 a = packets_detail_interpret(kind, words[base], centred, arithmetic);
-        const vec4 b = packets_detail_interpret(kind, words[base + 1u], centred, arithmetic);
+        const bool hi = (step & 1u) != 0u;
+        const vec4 a = packets_detail_interpret(kind, hi ? words.z : words.x, centred, arithmetic);
+        const vec4 b = packets_detail_interpret(kind, hi ? words.w : words.y, centred, arithmetic);
         even = vec4(a.x, a.z, b.x, b.z);
         odd = vec4(a.y, a.w, b.y, b.w);
         return;
@@ -1462,7 +1647,7 @@ void packets_detail_decode(const int kind, packets_packet packet, uint step, con
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_LOW_BITS) == 2) {
         // A sub-step's codes are the 16 bits at bit 16 step of the packet's.
         uint e, o;
-        packets_detail_split_low2((packet.low[step >> 1] >> (16u * (step & 1u))) & 0xffffu, e, o);
+        packets_detail_split_low2(((step < 2u ? packet.low.x : packet.low.y) >> (16u * (step & 1u))) & 0xffffu, e, o);
         packets_detail_high_codes(kind, packet, step, 2u, e, o);
         even = packets_detail_interpret(kind, e, centred, arithmetic);
         odd = packets_detail_interpret(kind, o, centred, arithmetic);
@@ -1481,7 +1666,7 @@ void packets_detail_decode(const int kind, packets_packet packet, uint step, con
     }
 #endif
     // 4-bit codes and their high bits.
-    const uint word = packet.low[step];
+    const uint word = PACKETS_DETAIL_UVEC4_AT(packet.low, step);
     uint he = 0u, ho = 0u;
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 1)
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_HIGH_BITS) == 1)
@@ -1489,7 +1674,7 @@ void packets_detail_decode(const int kind, packets_packet packet, uint step, con
 #endif
 #if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_HIGH_BITS, 2)
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_HIGH_BITS) == 2)
-        packets_detail_split_high2((packet.high[step >> 1] >> (16u * (step & 1u))) & 0xffffu, he, ho);
+        packets_detail_split_high2(((step < 2u ? packet.high.x : packet.high.y) >> (16u * (step & 1u))) & 0xffffu, he, ho);
 #endif
     even = packets_detail_interpret(kind, (word & 0x0f0f0f0fu) | he, centred, arithmetic);
     odd = packets_detail_interpret(kind, ((word >> 4) & 0x0f0f0f0fu) | ho, centred, arithmetic);
@@ -1574,10 +1759,16 @@ void packets_values(const int kind, packets_packet packet, uint step, out vec4 e
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_COEFF_BIAS) != 0
         || PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODES) == SEISMIC_CODES_OFFSET) {
         const float bias = packets_bias(kind, packet, packets_groups(kind) == 2u ? step >> 1 : 0u);
-        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-            even[i] = seismic_fma_rn(scale, even[i], bias);
-            odd[i] = seismic_fma_rn(scale, odd[i], bias);
-        }
+        even = vec4(
+            seismic_fma_rn(scale, even.x, bias),
+            seismic_fma_rn(scale, even.y, bias),
+            seismic_fma_rn(scale, even.z, bias),
+            seismic_fma_rn(scale, even.w, bias));
+        odd = vec4(
+            seismic_fma_rn(scale, odd.x, bias),
+            seismic_fma_rn(scale, odd.y, bias),
+            seismic_fma_rn(scale, odd.z, bias),
+            seismic_fma_rn(scale, odd.w, bias));
     } else {
         even *= scale;
         odd *= scale;
@@ -1588,10 +1779,16 @@ void packets_values(const int kind, packets_packet packet, uint step, out vec4 e
 // them (`packets_detail_value`): a zero keeps the sign of scale * 0.
 void packets_exact_values(const int kind, packets_packet packet, uint step, out vec4 even, out vec4 odd) {
     packets_detail_decode(kind, packet, step, true, false, even, odd);
-    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-        even[i] = packets_detail_value(kind, packet, step, even[i]);
-        odd[i] = packets_detail_value(kind, packet, step, odd[i]);
-    }
+    even = vec4(
+        packets_detail_value(kind, packet, step, even.x),
+        packets_detail_value(kind, packet, step, even.y),
+        packets_detail_value(kind, packet, step, even.z),
+        packets_detail_value(kind, packet, step, even.w));
+    odd = vec4(
+        packets_detail_value(kind, packet, step, odd.x),
+        packets_detail_value(kind, packet, step, odd.y),
+        packets_detail_value(kind, packet, step, odd.z),
+        packets_detail_value(kind, packet, step, odd.w));
 }
 
 // One decoded logical weight value (used by gathers such as the embedding):
@@ -1600,5 +1797,7 @@ float packets_value_at(const int kind, packets_packet packet, uint i) {
     vec4 even, odd;
     packets_detail_decode(kind, packet, i >> 3, true, false, even, odd);
     const uint lane = (i & 7u) >> 1;
-    return packets_detail_value(kind, packet, i >> 3, (i & 1u) != 0u ? odd[lane] : even[lane]);
+    const vec4 src = (i & 1u) != 0u ? odd : even;
+    const float code = lane == 0u ? src.x : (lane == 1u ? src.y : (lane == 2u ? src.z : src.w));
+    return packets_detail_value(kind, packet, i >> 3, code);
 }

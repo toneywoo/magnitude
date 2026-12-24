@@ -3511,9 +3511,11 @@ impl ExecutionPlan {
 ///   streamed layer `2` cuts (`1` host-gate `wait_event` cut + `1` AGX
 ///   indirect-dispatch cut) + `1` site-gate cut per CPU-sited layer.
 /// - Pipelined target decode: `decode_step_cbs * limits.flights().groups()`.
-/// - Streamed/chained prefill: `SubmissionChunks::count(places * (blocks + 2))`
+/// - Streamed/chained prefill: `SubmissionChunks::count_prefill(places * (blocks + 2))`
 ///   base submissions + `places * host_tables` gate cuts + per streamed layer
-///   `windows * (1 + 2 * window_rounds + 1 + has_host_tier) + 1` fill/cut CBs +
+///   `fill_places * (windows * (1 + 2 * window_rounds + 1 + has_host_tier) + 1)`
+///   fill/cut CBs (where `fill_places = 1` under `tier_copy_dma` and `places`
+///   when fills run per-place on the compute queue, e.g. Metal) +
 ///   `(groups - 1) * decode_step_cbs` for any concurrent pipelined step.
 /// - Concurrent non-target submissions from `limits.class_slots(places,
 ///   fronts)`: readout + drafter (if enabled) + vision (if enabled) + state +
@@ -3557,7 +3559,11 @@ fn command_buffer_capacity(
             .saturating_add(1)
             .saturating_add(tier_indirect);
         let per_layer = windows.saturating_mul(per_window).saturating_add(1);
-        layers.saturating_mul(per_layer)
+        // On backends where `OnceStage::Fill` shares the compute queue
+        // (`!tier_copy_dma`, e.g. Metal), `run_sets` submits one fill (with
+        // pre-fill flush + round cuts) per chain place per window per layer.
+        let fill_places = if bank.tier_copy_dma() { 1 } else { places };
+        layers.saturating_mul(fill_places).saturating_mul(per_layer)
     });
     let chain_in_flight = chain_chunks
         .saturating_add(places.saturating_mul(host_tables))
@@ -6372,7 +6378,7 @@ mod tests {
             fn exit(&self, _: &tracing::span::Id) {}
         }
         let events = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(Events(events.clone()), run);
+        crate::test_support::with_test_tracing_subscriber(Events(events.clone()), run);
         let logged = events.lock().unwrap().clone();
         logged
     }
@@ -6698,6 +6704,67 @@ mod tests {
                 "layers={layers}, groups={groups}: derived {derived} < decode minimum {decode_minimum}"
             );
         }
+
+        // Multi-place Metal chains (`!tier_copy_dma`) run fills per place on
+        // the compute queue: `command_buffer_capacity` must scale
+        // `streamed_chain_cuts` by `places` so `newCommandQueueWithMaxCommandBufferCount:`
+        // never deadlocks mid-prefill behind an unopened host gate.
+        let multi_place_draft = |context_limit: u64, chain_places: usize| {
+            let mut definition = routed_fixture_definition(RoutedShape {
+                layers: 16,
+                experts: 16,
+                selected: 2,
+                hidden: 256,
+                intermediate: 256,
+            });
+            definition.decoder.context_limit = context_limit;
+            let manifest = gemma_moe_fixture_manifest(&definition);
+            let limits = ResourceLimits {
+                chain_capacity: std::num::NonZeroUsize::new(chain_places).unwrap(),
+                ..LIMITS
+            };
+            ExecutionPlanner::prepare(
+                &device,
+                &manifest,
+                &definition,
+                ComponentSelection { head: false, vision: false },
+                ExecutionPath::Native,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                limits,
+            )
+            .unwrap()
+            .streaming::<AssessmentMemoryCharge>(&definition, None, &budget)
+            .unwrap()
+            .streamed(&definition, &synthetic(), &budget)
+            .unwrap()
+            .into_draft()
+        };
+        let streamed_p1 = multi_place_draft(512, 1);
+        let streamed_p4 = multi_place_draft(2048, 4);
+        let bank_p1 = streamed_p1.load().expert_bank().expect("streamed bank (1 place)");
+        let bank_p4 = streamed_p4.load().expert_bank().expect("streamed bank (multi-place)");
+        assert!(!bank_p4.tier_copy_dma(), "Metal fixture must not use tier_copy_dma");
+        let places_1 = usize::try_from(bank_p1.places).unwrap();
+        let places_4 = usize::try_from(bank_p4.places).unwrap();
+        assert_eq!(places_1, 1, "expected 1-place bank plan at context_limit=512");
+        assert!(places_4 > 1, "expected multi-place bank plan at context_limit=2048, got places={places_4}");
+        let per_window = 1
+            + usize::try_from(bank_p4.window_rounds()).unwrap() * 2
+            + 1
+            + usize::from(bank_p4.host_slots > 0);
+        let per_layer = usize::try_from(bank_p4.windows()).unwrap() * per_window + 1;
+        let expected_chain_cuts = bank_p4.layers().len() * places_4 * per_layer;
+        let cap_p1 = cap(&streamed_p1);
+        let cap_p4 = cap(&streamed_p4);
+        assert!(
+            cap_p4 >= expected_chain_cuts,
+            "multi-place capacity {cap_p4} must cover per-place chain fill cuts {expected_chain_cuts}"
+        );
+        assert!(
+            cap_p4 > cap_p1,
+            "multi-place capacity ({cap_p4}, places={places_4}) must strictly exceed single-place ({cap_p1}, places={places_1})"
+        );
     }
 
     #[test]
@@ -7205,12 +7272,26 @@ mod tests {
             larger_fresh.bounds.device_process,
             "floor-primed cache hit must match fresh budgeted packing slack at larger bank slots",
         );
+        // With `Packing::stranded_bytes` reporting true uncarved shared-block
+        // slack (`free_bytes()`), roomy spare at `floor` allocates larger
+        // shared blocks with more uncarved slack than the tight 512 KiB spare
+        // at `larger`, where block-halving tightens blocks toward 2 MiB
+        // granules. Verify both that halving tightened slack relative to floor
+        // and that it tightened slack relative to the roomy stable budget at
+        // the same larger bank slots.
         assert!(
             larger_cached.bounds.device_process.bytes().unwrap()
-                > floor_cached.bounds.device_process.bytes().unwrap(),
-            "straddling live budget must cross halving boundary between floor ({} B) and larger bank ({} B)",
+                < floor_cached.bounds.device_process.bytes().unwrap(),
+            "straddling live budget must cross halving boundary and tighten packing slack between floor ({} B) and larger bank ({} B)",
             floor_cached.bounds.device_process.bytes().unwrap(),
             larger_cached.bounds.device_process.bytes().unwrap(),
+        );
+        assert!(
+            larger_cached.bounds.device_process.bytes().unwrap()
+                < larger_fresh_stable.bounds.device_process.bytes().unwrap(),
+            "tight live budget ({} B) must halve packing slack below stable budget ({} B) at the same bank slots",
+            larger_cached.bounds.device_process.bytes().unwrap(),
+            larger_fresh_stable.bounds.device_process.bytes().unwrap(),
         );
     }
 
@@ -9942,6 +10023,7 @@ mod tests {
             block_size: 16, // 15 DFlash proposals
             mask: DraftMask::Token(TokenId(0)),
             layout: BlockLayout::MaskSlots,
+            input_basis: None,
         });
         definition.validate().unwrap();
 
@@ -11317,6 +11399,7 @@ mod tests {
                     down: descriptor(&name("ffn_down_shexp"), &[hidden, features]),
                     gate: SharedExpertGate::Sigmoid(descriptor(&name("ffn_gate_inp_shexp"), &[hidden])),
                     output_norm: None,
+                    input_basis: None,
                 }),
             }))
         };
@@ -11540,23 +11623,24 @@ mod tests {
             0,
             seismic::GraphCost::None,
         );
-        // Large mixed-quant MoE shaped like Qwen3.8 on a 48 GB unified Mac
-        // (~42 GB weights: 32 layers, 512 experts) where the expert bank
-        // carries hundreds of MiB of pool-block, record-table, and directory
-        // overhead above `WholeForm::Resident`.
+        // Large mixed-quant MoE on a 48 GB unified Mac (~44 GB weights: 128
+        // layers, 128 experts, intermediate 512) with tied embedding/output
+        // (so `with_streamed_embedding` does not drop 622 MiB behind the tight
+        // WholeForm::Bank vs WholeForm::Resident band) where the expert bank's
+        // pool-block, record-table, and directory overhead across 128 layers
+        // exceeds `WholeForm::Resident`'s single-layer expert upload peak even
+        // after front-loading oversized weights (#828).
         let mut definition = routed_fixture_definition(RoutedShape {
-            layers: 32,
-            experts: 512,
+            layers: 128,
+            experts: 128,
             selected: 8,
             hidden: 2048,
             intermediate: 512,
         });
-        // Real Qwen3.8-scale vocabulary (`151,936`) so `embedding`/`output`
-        // dominate `target_upload_peak_bytes` in both `WholeForm::Bank` and
-        // `WholeForm::Resident`, exposing the bank's slab/record-table overhead.
+        // Real Qwen3.8-scale vocabulary (`151,936`), tied with `output`.
         definition.decoder.vocabulary = 151_936;
         definition.decoder.entry.embedding.shape[0] = 151_936;
-        definition.decoder.exit.output.shape[0] = 151_936;
+        definition.decoder.exit.output = definition.decoder.entry.embedding.clone();
         definition.decoder.context_limit = 8192;
         let manifest = mixed_quant_moe_fixture_manifest(&definition);
         let mut limits = LIMITS;

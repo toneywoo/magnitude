@@ -270,6 +270,12 @@ Patch 0050 lists `enable_thinking` among the Ministral 3 handler's context varia
 so reasoning inspection never probed the switch on a template such as Mistral 5's, and a request
 to disable reasoning was refused as unsupported.
 
+Patch 0053 makes the Gemma 4 tool grammar enforce a string argument's `format` (`date`, `time`,
+`date-time`, `uuid`) and `pattern`. Gemma 4 writes strings unescaped between `<|"|>` delimiters, so
+the pattern translation takes the spelling of characters as a parameter: JSON text as before, or the
+value itself. A pattern that admits every character of the delimiter could admit the delimiter, and
+stays loosened and recorded as before.
+
 Patch 0051 implements `map` with a filter name, as upstream's `59695669f` (llama.cpp PR #24033)
 does: `types | map('upper')` applies the named filter to each item, with the arguments after the
 name as the filter's own. The extracted revision implemented only `map(attribute=...)` and refused
@@ -286,6 +292,16 @@ message where Jinja2 removes it, and `strip` with a multi-byte character removed
 characters share and left text that is not UTF-8. Whitespace is what Python's `str.isspace`
 accepts. The `chars=none` handling and argument validation the same upstream commit adds in
 `common/jinja/value.cpp` are not ported.
+
+Patch 0054 ports llama.cpp `5de733437bc5` to the extracted parsers, including the local
+Ergo and Inkling variants. PEG rule names use tool and parameter indices because sanitizing
+names such as `list-databases` and `list_databases` gives the same identifier. The grammar
+still matches the original names in calls.
+
+Patch 0055 hardens `_raw_pattern_text` (Patch 0053) and `foreach_function` (Patch 0054): `_raw_pattern_text`
+escapes ASCII DEL (`0x7F`) in double-quoted GBNF literals and catches `unsupported_pattern` / `invalid_pattern`
+to return `std::nullopt` rather than throwing out of Gemma 4 grammar construction, and `foreach_function`
+returns early when `tools` is not a JSON array instead of indexing a non-array JSON value.
 
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a

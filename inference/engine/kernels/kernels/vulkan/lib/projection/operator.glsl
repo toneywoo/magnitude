@@ -158,6 +158,19 @@ void projection_single_finalize() {
 #if SEISMIC_PROJECTION_SEGMENTS
 #include "segments.glsl"
 
+#ifdef PROJECTION_SEGMENT_RHT
+#define PROJECTION_SEG_GEMV_DECL_RHT int _psgv_rht = 0;
+#define PROJECTION_SEG_GEMV_SET_RHT(s) _psgv_rht = PROJECTION_SEGMENT_RHT(s);
+#define PROJECTION_SEG_GEMV_INPUT projection_rht(_psgv_x, _psgv_rht)
+#else
+#define PROJECTION_SEG_GEMV_DECL_RHT
+#define PROJECTION_SEG_GEMV_SET_RHT(s)
+#define PROJECTION_SEG_GEMV_INPUT _psgv_x
+#endif
+#ifndef PROJECTION_SEGMENT_ROWS
+#define PROJECTION_SEGMENT_ROWS(s) projected_rows(0u)
+#endif
+
 // Segment s's GEMV workgroups: `tile` counts down through the segments'
 // tiles of `per` weight rows each. Only collects descriptors here so the
 // single unpaired (and optional paired) `projection_gemv` body is expanded
@@ -177,12 +190,14 @@ void projection_single_finalize() {
                 _psgv_partner = PROJECTION_PARTNER##s;                                                  \
                 _psgv_out = PROJECTION_OUTPUT##s;                                                       \
                 _psgv_rows = uint(PROJECTION_N##s);                                                     \
+                PROJECTION_SEG_GEMV_SET_RHT(s)                                                          \
             } else {                                                                                    \
                 _psgv_found = true;                                                                     \
                 _psgv_kind = PROJECTION_KIND##s;                                                        \
                 _psgv_w = PROJECTION_WEIGHT##s;                                                         \
                 _psgv_out = PROJECTION_OUTPUT##s;                                                       \
                 _psgv_rows = uint(PROJECTION_N##s);                                                     \
+                PROJECTION_SEG_GEMV_SET_RHT(s)                                                          \
             }                                                                                           \
             _psgv_done = true;                                                                          \
         } else {                                                                                        \
@@ -190,12 +205,24 @@ void projection_single_finalize() {
         }                                                                                               \
     }
 
+#if PROJECTION_ANY_UNPAIRED
+#define PROJECTION_SEG_GEMV_RUN_UNPAIRED(MAXM_ARG)                                                      \
+    if (_psgv_found)                                                                                    \
+        projection_gemv(_psgv_kind, _psgv_kind, false, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES,           \
+            (MAXM_ARG), SEISMIC_TUNE_STAGE == 1, SEISMIC_TUNE_DECODE == 1, PROJECTION_NORM,             \
+            PROJECTION_SEG_GEMV_INPUT, _psgv_out, _psgv_w, _psgv_w, _psgv_m, _psgv_rows, PROJECTION_K,  \
+            _psgv_tile);
+#else
+#define PROJECTION_SEG_GEMV_RUN_UNPAIRED(MAXM_ARG)
+#endif
+
 #if PROJECTION_ANY_PAIRED
 #define PROJECTION_SEG_GEMV_RUN_PAIRED(MAXM_ARG)                                                        \
     if (_psgv_paired)                                                                                   \
         projection_gemv(_psgv_kind, _psgv_partner_kind, true, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES,    \
             (MAXM_ARG), SEISMIC_TUNE_STAGE == 1, SEISMIC_TUNE_DECODE == 1, PROJECTION_NORM,             \
-            _psgv_x, _psgv_out, _psgv_w, _psgv_partner, _psgv_m, _psgv_rows, PROJECTION_K, _psgv_tile);
+            PROJECTION_SEG_GEMV_INPUT, _psgv_out, _psgv_w, _psgv_partner, _psgv_m, _psgv_rows,          \
+            PROJECTION_K, _psgv_tile);
 #else
 #define PROJECTION_SEG_GEMV_RUN_PAIRED(MAXM_ARG)
 #endif
@@ -212,14 +239,12 @@ void projection_single_finalize() {
         bool _psgv_found = false;                                                                       \
         bool _psgv_paired = false;                                                                      \
         int _psgv_kind = PROJECTION_KIND0, _psgv_partner_kind = PROJECTION_KIND0;                       \
+        PROJECTION_SEG_GEMV_DECL_RHT                                                                    \
         projection_weights _psgv_w, _psgv_partner;                                                      \
         projection_epilogue _psgv_out;                                                                  \
         uint _psgv_rows = 0u;                                                                           \
         PROJECTION_EACH_SEGMENT(PROJECTION_SEGMENT_GEMV)                                                \
-        if (_psgv_found)                                                                                \
-            projection_gemv(_psgv_kind, _psgv_kind, false, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES,       \
-                (MAXM_ARG), SEISMIC_TUNE_STAGE == 1, SEISMIC_TUNE_DECODE == 1, PROJECTION_NORM,         \
-                _psgv_x, _psgv_out, _psgv_w, _psgv_w, _psgv_m, _psgv_rows, PROJECTION_K, _psgv_tile);   \
+        PROJECTION_SEG_GEMV_RUN_UNPAIRED(MAXM_ARG)                                                      \
         PROJECTION_SEG_GEMV_RUN_PAIRED(MAXM_ARG)                                                        \
     } while (false)
 
@@ -242,18 +267,29 @@ void projection_single_finalize() {
                 _psgm_partner = PROJECTION_PARTNER##s;                                                  \
                 _psgm_out = PROJECTION_OUTPUT##s;                                                       \
                 _psgm_rows = uint(PROJECTION_N##s);                                                     \
+                _psgm_x = PROJECTION_SEGMENT_ROWS(s);                                                   \
             } else {                                                                                    \
                 _psgm_found = true;                                                                     \
                 _psgm_kind = PROJECTION_KIND##s;                                                        \
                 _psgm_w = PROJECTION_WEIGHT##s;                                                         \
                 _psgm_out = PROJECTION_OUTPUT##s;                                                       \
                 _psgm_rows = uint(PROJECTION_N##s);                                                     \
+                _psgm_x = PROJECTION_SEGMENT_ROWS(s);                                                   \
             }                                                                                           \
             _psgm_done = true;                                                                          \
         } else {                                                                                        \
             _psgm_tile -= _psgm_tiles;                                                                  \
         }                                                                                               \
     }
+
+#if PROJECTION_ANY_UNPAIRED
+#define PROJECTION_SEG_GEMM_RUN_UNPAIRED()                                                              \
+    if (_psgm_found)                                                                                    \
+        projection_gemm(_psgm_kind, _psgm_x, _psgm_out, _psgm_w, _psgm_m, _psgm_rows,                   \
+            PROJECTION_K, gl_WorkGroupID.y, _psgm_tile, 0xffffffffu);
+#else
+#define PROJECTION_SEG_GEMM_RUN_UNPAIRED()
+#endif
 
 #if PROJECTION_ANY_PAIRED
 #define PROJECTION_SEG_GEMM_RUN_PAIRED()                                                                \
@@ -270,7 +306,7 @@ void projection_single_finalize() {
         packets_stage_tables();                                                                         \
         const uint _psgm_tm = SEISMIC_TUNE_TILE_M, _psgm_tn = SEISMIC_TUNE_TILE_N;                      \
         const uint _psgm_m = PROJECTION_M;                                                              \
-        const projection_prologue _psgm_x = projected_rows(0u);                                         \
+        projection_prologue _psgm_x = projected_rows(0u);                                               \
         uint _psgm_tile = gl_WorkGroupID.x;                                                             \
         bool _psgm_done = false;                                                                        \
         bool _psgm_found = false;                                                                       \
@@ -280,9 +316,7 @@ void projection_single_finalize() {
         projection_epilogue _psgm_out;                                                                  \
         uint _psgm_rows = 0u;                                                                           \
         PROJECTION_EACH_SEGMENT(PROJECTION_SEGMENT_GEMM)                                                \
-        if (_psgm_found)                                                                                \
-            projection_gemm(_psgm_kind, _psgm_x, _psgm_out, _psgm_w, _psgm_m, _psgm_rows,               \
-                PROJECTION_K, gl_WorkGroupID.y, _psgm_tile, 0xffffffffu);                               \
+        PROJECTION_SEG_GEMM_RUN_UNPAIRED()                                                              \
         PROJECTION_SEG_GEMM_RUN_PAIRED()                                                                \
     } while (false)
 

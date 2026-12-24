@@ -10,7 +10,7 @@ mod capabilities;
 mod components;
 mod execution_plan;
 mod imports;
-pub(crate) use imports::ImportPlan;
+pub use imports::ImportPlan;
 mod programs;
 mod prices;
 pub use prices::{PlanForms, PlanPrices, PlanSteps, StreamedPrefillCosts};
@@ -54,7 +54,7 @@ pub use execution_plan::{
 };
 pub use programs::{
     BankedFeedForward, ConvolutionBinding, ConvolvedLayerBinding, CorrectorBinding, CorrectorLayerBinding,
-    DraftBlockBinding, DraftProgramPlan, DrafterProgramPlan, FeedForwardProgramSlot, HeadProgramPlan,
+    DraftBlockBinding, DraftProgramPlan, DraftShortlist, DrafterProgramPlan, FeedForwardProgramSlot, HeadProgramPlan,
     ImportProgramSlot, MarkovBinding, MixerProgramSlot, ProgramPlan, SelectorBinding,
     SharedHeadProgramPlan, StateProgramPlan, TapProgramPlan, TargetBlockProgramSlot,
     TargetProgramPlan, VisionProgramPlan,

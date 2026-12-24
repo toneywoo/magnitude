@@ -3,7 +3,7 @@ import { SidePanel } from "./components/panel/side-panel"
 import { SkillsSettings } from "./components/skills-settings"
 import { ErrorBoundary } from "./components/error-boundary"
 import { ErrorNotice, NoticeAction } from "./components/error-notice"
-import { RestartNotice, reachableAt, restartReason } from "./components/restart-notice"
+import { RestartNotice, networkWarningTitle, reachableAt, restartReason } from "./components/restart-notice"
 import { SkeletonLine, ConnectionsSkeleton } from "./components/page-skeletons"
 import { MachineCardSkeleton, ModelsSkeleton } from "./components/models/skeletons"
 import { Skeleton } from "./components/ui/skeleton"
@@ -101,8 +101,8 @@ import { SidebarUpdatePill, SidebarUpdateProvider, automaticUpdates, buildVersio
 
 const ALL_INTERFACES = "all"
 const formatHost = (address: string) => address.includes(":") ? `[${address}]` : address
-const webAppUrl = (address: string, port: number) => `http://${formatHost(address)}:${port}`
-const inferenceUrl = (address: string, port: number) => `${webAppUrl(address, port)}/inference/v1`
+const webAppUrl = (address: string, port: number, tls: boolean) => `${tls ? "https" : "http"}://${formatHost(address)}:${port}`
+const inferenceUrl = (address: string, port: number, tls: boolean) => `${webAppUrl(address, port, tls)}/inference/v1`
 /** The exact command that moves an existing store; the root holds only hub/, locks/ and one JSON file. */
 const moveModelsCommand = (platform: string, from: string, to: string) => platform === "win32"
   ? `robocopy "${from}" "${to}" /E /MOVE`
@@ -454,7 +454,7 @@ function NetworkAccessRows() {
   return <>
     {disconnect.dialog}
     <SettingsRow label="Network access" hint={current ? <>{managed ? "Set by the container: it accepts connections on every interface with an API key. MAGNITUDE_NETWORK_KEY sets the key and MAGNITUDE_ALLOWED_HOSTS adds host names. " : remote ? "Network access settings can only be changed on the computer running Magnitude. " : "Let other devices on your network use Magnitude for inference. "}<a href={managed ? "https://docs.magnitude.dev/installation/docker" : "https://docs.magnitude.dev/api/network-access"} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 font-medium text-slate-700 hover:underline dark:text-slate-300">{managed ? "Docker guide" : "Network access guide"}<ArrowUpRightIcon aria-hidden="true" className="size-3" /></a></> : Result.isInitial(settings) ? <SkeletonLine className="h-4 text-xs" width="240px" /> : undefined}
-      alert={!busy && failure ? <ErrorNotice title="Network settings weren’t saved" description="Your previous saved settings are still in use." /> : Result.isFailure(settings) ? <ErrorNotice title="Couldn’t read network settings" description="The running service’s network settings have not been changed." /> : current && Option.isSome(current.warning) ? <ErrorNotice severity="warning" title="The saved network address couldn’t be used" description={current.warning.value} /> : undefined}
+      alert={!busy && failure ? <ErrorNotice title="Network settings weren’t saved" description="Your previous saved settings are still in use." /> : Result.isFailure(settings) ? <ErrorNotice title="Couldn’t read network settings" description="The running service’s network settings have not been changed." /> : current && Option.isSome(current.warning) ? <ErrorNotice severity="warning" title={networkWarningTitle(current.warning.value)} description={current.warning.value} /> : undefined}
       control={current && <Switch aria-label="Network access" checked={current.enabled} disabled={busy} onCheckedChange={checked => checked ? update({ enabled: Option.some(true) }) : disconnect.warn("TurnOffNetworkAccess", () => update({ enabled: Option.some(false) }))} />}>
       {current?.pending && !managed && <div className="mt-2"><RestartRequired storage={Option.none()} network={Option.some(current)} /></div>}
     </SettingsRow>
@@ -472,10 +472,10 @@ function NetworkAccessRows() {
       <SettingsRow nested label="Remote web interface"
         hint={managed ? "Always on in a container. Anyone with the network API key can sign in to the web interface to manage models and chats." : "Let other devices open this web interface using the API key above. Anyone with the key can manage models and chats; bind to Tailscale or a private IP rather than all interfaces."}
         control={<Switch aria-label="Remote web interface" checked={current.remoteApp} disabled={busy} onCheckedChange={checked => update({ remoteApp: Option.some(checked) })} />}>
-        {current.remoteApp && reachable && !managed && !current.pending && <div className="mt-2"><CopyCommand command={webAppUrl(reachable, current.port)} label="Copy web interface URL" /></div>}
+        {current.remoteApp && reachable && !managed && !current.pending && <div className="mt-2"><CopyCommand command={webAppUrl(reachable, current.port, current.tls)} label="Copy web interface URL" /></div>}
       </SettingsRow>
       {reachable && !managed && <SettingsRow nested label="Reachable at" hint={`Use this as the OpenAI-compatible base URL on other devices${current.requireApiKey ? ", with the API key above" : ""}. Anthropic-compatible apps use /inference/anthropic on the same address.`}>
-        <div className="mt-2"><CopyCommand command={inferenceUrl(reachable, current.port)} label="Copy base URL" /></div>
+        <div className="mt-2"><CopyCommand command={inferenceUrl(reachable, current.port, current.tls)} label="Copy base URL" /></div>
       </SettingsRow>}
     </>}
   </>
