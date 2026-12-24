@@ -3,7 +3,7 @@ title: "网络访问"
 description: "通过你的网络或 SSH 隧道连接到 Magnitude。"
 ---
 
-> 译自 [docs/api/network-access.mdx](../../docs/api/network-access.mdx)｜基线 commit `6b15ae63`（2026-12-14 随上游 main 重译）｜2026-12-13 译｜[索引与约定](../INDEX.md)
+> 译自 [docs/api/network-access.mdx](../../docs/api/network-access.mdx)｜基线 commit `5f36f24`（2026-12-24 随上游 main 重译）｜2026-12-13 译｜[索引与约定](../INDEX.md)
 
 默认情况下，API 只在运行 Magnitude 的电脑上可用。网络访问让推理 API 对你网络上的其他设备可用。默认情况下，Magnitude Web 界面仍只在运行 Magnitude 的电脑本地（或经 [SSH 隧道](#ssh-隧道)到达）；你可以选择通过 **Remote web interface**（`network.remoteApp`）在远程提供它，用你的网络 API 密钥登录。在 [Docker](../installation/docker.mdx) 中，容器总是用容器的网络密钥提供浏览器应用。
 
@@ -62,7 +62,27 @@ Magnitude 跑在 [Docker](../installation/docker.mdx) 里时，浏览器应用�
 - Magnitude 重启时浏览器保持登录；`network.apiKey`（或 `MAGNITUDE_NETWORK_KEY`）变化时登出。
 - 五次错误密钥之后，每次再尝试的等待时间更长，最长一分钟。
 
-连接是纯 HTTP。在你信任的网络或私有网络（如 Tailscale）上使用它，或在 Magnitude 前面放一个 HTTPS 反向代理（如 Tailscale Serve）；如果它的名字不是 `.ts.net` 名，把该名字加进 [`network.allowedHosts`](#自定义主机名)。
+除非你[经 HTTPS 提供它](#https)，连接是纯 HTTP。没有 HTTPS 时，在你信任的网络或私有网络（如 Tailscale）上使用它，或在 Magnitude 前面放一个 HTTPS 反向代理（如 Tailscale Serve）；如果它的名字不是 `.ts.net` 名，把该名字加进 [`network.allowedHosts`](#自定义主机名)。
+
+## HTTPS
+
+Magnitude 可以用你自己的证书经 HTTPS 提供网络地址。在 `config.json` 的 `network` 下加 `tls`，写上证书（含证书链）与私钥的 PEM 文件路径，运行 Magnitude 的账户要能读它们：
+
+```json
+{
+  "network": {
+    "enabled": true,
+    "bind": "192.168.1.20",
+    "apiKey": "YOUR_LONG_RANDOM_KEY",
+    "tls": { "certificate": "/path/to/cert.pem", "key": "/path/to/key.pem" }
+  }
+}
+```
+
+- `bind` 必须是这台计算机上一个非回环的 IP 地址。本机的应用继续用 `127.0.0.1` 上的纯 HTTP，所以 HTTPS 有自己独立的监听器。
+- 其他设备用 `https://ADDRESS:10100`，并且必须信任证书的签发者。证书必须写明 `ADDRESS`，或 [`network.allowedHosts`](#自定义主机名) 里列出的某个名字。
+- 如果缺 `bind`，或文件读不了、不匹配，Magnitude 只对本机提供服务，**Settings → Network** 会显示原因。
+- 更换文件后重启 Magnitude。
 
 ## SSH 隧道
 

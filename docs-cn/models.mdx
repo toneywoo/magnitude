@@ -3,13 +3,13 @@ title: "模型"
 description: "从 Hugging Face 查找、下载与管理模型。"
 ---
 
-> 译自 [docs/models.mdx](../docs/models.mdx)｜基线 commit `6b15ae63`（2026-12-14 随上游 main 重译）｜2026-12-13 译｜[索引与约定](INDEX.md)
+> 译自 [docs/models.mdx](../docs/models.mdx)｜基线 commit `5f36f24`（2026-12-24 随上游 main 重译）｜2026-12-13 译｜[索引与约定](INDEX.md)
 
 Magnitude 运行来自 Hugging Face 的模型：Magnitude 为你的机器推荐的模型、受支持模型家族的任何量化或微调版、以及你电脑上已有的 GGUF 文件。
 
 ## 推荐
 
-Magnitude 实测模型在你机器上的运行表现，推荐在它上面跑得好的模型。第一次打开 Magnitude 时、以及在你下载模型之前，都能看到它们。用 **Only models from US developers** 收窄列表。
+Magnitude 实测模型在你机器上的运行表现，推荐在它上面跑得好的模型。设置过程中、以及 **Models → Explore** 下，都能看到推荐。电脑上有了模型之后，**Models** 默认打开到 **Your models**；切换到 **Explore** 可以再看推荐。设置过程中，用 **Only models from US developers** 收窄列表。
 
 打开一条推荐可以比较它的各个量化：每个都显示估计速度、大小、以及模型有多少放得进 GPU 显存、多少留在 RAM、多少要从你的 SSD 流式读取。**Best** 标出 Magnitude 选定的量化。更小的量化更快、需要的内存更少；更大的更接近原模型。速度是针对长 agent 对话的估计，不是你任务的基准。
 

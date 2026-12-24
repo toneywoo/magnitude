@@ -1,7 +1,7 @@
 # Magnitude 文档中文译本：索引与约定
 
 本目录（`docs-cn/`）是仓库根 `README.md` 与 `docs/`（docs.magnitude.dev 的 Mintlify 站点源码）的中文翻译镜像，供中文读者快速上手与查阅。
-译文基线：fork `toneywoo/magnitude` 分支 `cn`，上游基线 commit `0db3298`（跟踪 magnitudedev/magnitude，2026-12-22 随上游 main 同步：重译 1 篇 mdx——integrations/oh-my-pi（安装链接锚点 #installation 改 #install、MODEL_ID 段补独立发布二进制未改名时按可执行文件名运行一句）。此前为 `653e41e`，2026-12-21 随上游 main 同步；再此前为 `6481d30`，2026-12-19，`7664be5`，2026-12-18，上游强制推送重写了历史、用移植法重建，`20d05144`，2026-12-17，`56b0ae28`，2026-12-16，`7f57385b`，2026-12-15，`6b15ae63`，2026-12-14）。
+译文基线：fork `toneywoo/magnitude` 分支 `cn`，上游基线 commit `5f36f24`（跟踪 magnitudedev/magnitude，2026-12-24 随上游 main 同步：重译 3 篇 mdx——api/network-access（纯 HTTP 段加"除非你经 HTTPS 提供它"、新增 HTTPS 节）、models（推荐来源句改为设置过程中与 **Models → Explore** 下）、reference/configuration-file（键表新增 `network.tls` 行、无效值段补 tls 回退句）。此前为 `0db3298`，2026-12-22 随上游 main 同步：重译 1 篇 mdx——integrations/oh-my-pi（安装链接锚点 #installation 改 #install、MODEL_ID 段补独立发布二进制未改名时按可执行文件名运行一句）。再此前为 `653e41e`，2026-12-21 随上游 main 同步；再此前为 `6481d30`，2026-12-19，`7664be5`，2026-12-18，上游强制推送重写了历史、用移植法重建，`20d05144`，2026-12-17，`56b0ae28`，2026-12-16，`7f57385b`，2026-12-15，`6b15ae63`，2026-12-14）。
 
 ## 同步记录
 
@@ -17,6 +17,8 @@
 - 2026-12-21：`6481d30b1` → `653e41e1c`（131 个提交；文档改动 2 篇已重译并改头注：根 README.md——删去 Desktop 0.3.21/0.3.22 应用内更新失败的 NOTE 块（该问题已在后续版本修复）；docs/troubleshooting.mdx——删去"从 0.3.21 或 0.3.22 升级"节与"Windows 保存不了更新"节（0.1.4/0.1.5），0.3.21/0.3.22 段并入"应用更新失败"节末尾（版本号加粗）。其余变动为代码与 .changeset/*，不在镜像范围）。
 
 - 2026-12-22：`653e41e1c` → `0db329818`（35 个提交；文档改动 1 篇 mdx 已重译并改头注：integrations/oh-my-pi.mdx——安装链接锚点 `#installation` 改为 `#install`；MODEL_ID 替换段新增一句：如果下载的是独立发布二进制（例如 `omp-windows-x64.exe`）、没有改名为 `omp`，就用那个可执行文件名运行。其余变动为代码与 .changeset/*（Version Packages #799、executor 的 partial-bank MTP 前置槽幻觉与过早让出修复、experts 的 Bank 租约延迟认领、metal 的 prefill 防护等），不在镜像范围）。
+
+- 2026-12-24：`0db329818` → `5f36f24`（96 个提交；文档改动 3 篇 mdx 已重译并改头注：api/network-access.mdx——纯 HTTP 段首句加"除非你经 HTTPS 提供它"的链接、后半改"没有 HTTPS 时"，新增"## HTTPS"节（用自有证书经 HTTPS 提供网络地址、`network.tls` 写证书（含证书链）与私钥的 PEM 路径、json 配置示例与要点）；models.mdx——推荐来源句由"第一次打开 Magnitude 时、以及在你下载模型之前"改为"设置过程中、以及 **Models → Explore** 下"；reference/configuration-file.mdx——键表新增 `network.tls` 行（证书（含证书链）与私钥的 PEM 文件路径、此后 `network.bind` 地址经 HTTPS 提供，链接 `../api/network-access#https`），无效值段补 tls 回退句。其余变动为 web/ 前端代码与测试，不在镜像范围）。
 
 ## 组织约定
 

@@ -3,7 +3,7 @@ title: "配置文件"
 description: "config.json 里的每个键。"
 ---
 
-> 译自 [docs/reference/configuration-file.mdx](../../docs/reference/configuration-file.mdx)｜基线 commit `7f57385b`（2026-12-15 随上游 main 重译）｜2026-12-13 译｜[索引与约定](../INDEX.md)
+> 译自 [docs/reference/configuration-file.mdx](../../docs/reference/configuration-file.mdx)｜基线 commit `5f36f24`（2026-12-24 随上游 main 重译）｜2026-12-13 译｜[索引与约定](../INDEX.md)
 
 Magnitude 读取 `~/.magnitude/config.json`，Windows 上是 `%USERPROFILE%\.magnitude\config.json`。**Settings** 写的也是同一个文件。Magnitude 不认识的键会保留。
 
@@ -37,6 +37,7 @@ Magnitude 读取 `~/.magnitude/config.json`，Windows 上是 `%USERPROFILE%\.mag
 | `network.requireApiKey` | `false` 允许其他设备不带密钥进行推理连接。默认 `true`。远程 Web 登录仍要求 `network.apiKey`。 | 下次启动 |
 | `network.remoteApp` | `network.enabled` 为 `true` 时，`true` 在远程提供浏览器 Web 界面，用 `network.apiKey` 登录。原生安装默认 `false`（Docker 中总是 `true`）。 | 下次启动 |
 | `network.allowedHosts` | 除 IP 地址、`localhost`、`host.docker.internal` 与 `.ts.net` 名称之外，还接受的其他设备请求中的主机名。 | 下次启动 |
+| `network.tls` | `{"certificate": "...", "key": "..."}`：证书（含证书链）与私钥的 PEM 文件路径。此后 `network.bind` 地址经 HTTPS 提供服务；回环仍是纯 HTTP。要求 `network.bind` 是一个非回环 IP 地址。见[网络访问](../api/network-access.mdx#https)。 | 下次启动 |
 | `inference.enginePort` | 钉住内部推理引擎的回环端口（`1`–`65535`）。省略时自动挑一个空闲端口。被 `MAGNITUDE_ENGINE_PORT` 覆盖。 | 下次启动 |
 | `devices` | 用于推理的 GPU：`{"mode": "automatic"}` 或 `{"mode": "custom", "deviceIds": [...]}`。由 **Models** 与 `magnitude devices set` 管理。 | 从 CLI/应用立即（手动编辑则下次启动） |
 | `memoryLimits` | 以字节计的 RAM/VRAM 上限与保留（`host`、`vram`，以及按物理设备 ID 的每 GPU `devices`）。省略表示自动。由 **Models** 与 `magnitude memory` 管理。 | 从 CLI/应用立即（手动编辑则下次启动） |
@@ -49,7 +50,7 @@ Magnitude 读取 `~/.magnitude/config.json`，Windows 上是 `%USERPROFILE%\.mag
 | `pinnedVersion` | 更新停留的版本。由 `magnitude update pin` 与 `magnitude update install <version>` 设置；`magnitude update unpin` 移除它。 | 立即 |
 | `onboarding` | 首次运行设置完成后为 `Completed`。省略时重新显示设置。 | 下次应用启动 |
 
-无效的值会被忽略并记录日志。相对路径的 `modelsDirectory`、或不是 IP 地址的 `network.bind` 会回退到默认值，**Settings** 会显示原因。
+无效的值会被忽略并记录日志。相对路径的 `modelsDirectory`、或不是 IP 地址的 `network.bind` 会回退到默认值，**Settings** 会显示原因。没有这样一个 `network.bind` 的 `network.tls`、或文件读不了、不匹配的，会让 Magnitude 只对本机提供服务，同样在 **Settings** 里显示原因。
 
 ## `~/.magnitude` 下的其他文件
 
