@@ -8,7 +8,15 @@ import {
   type LocalInferenceHardware,
 } from "@magnitudedev/sdk"
 import { MachineCard, type MachineMemoryLimitsProps } from "./parts"
-import { buildMemoryLimitDomains, buildMemoryLimitsPayload, computeSliderBounds } from "./memory-limits"
+import {
+  buildMemoryLimitDomains,
+  buildMemoryLimitsPayload,
+  computeSliderBounds,
+  planMemoryLimitsApply,
+  resetDraftToAuto,
+  toggleGpuInDraft,
+  type MemoryLimitsDraftState,
+} from "./memory-limits"
 import { machineView } from "./machine"
 import type { MachineView } from "./view"
 
@@ -452,6 +460,157 @@ describe("MachineCard memory limits progressive disclosure", () => {
     ).toEqual({
       host: { maxBytes: 64 * GiB },
       vram: { maxBytes: 12 * GiB },
+    })
+  })
+
+  it("sends custom mode when enabling a secondary-backend GPU that Automatic excluded (#854)", () => {
+    const rtxUuid = LocalInferenceAcceleratorIdSchema.make("uuid:3060")
+    const quadroUuid = LocalInferenceAcceleratorIdSchema.make("uuid:p5000")
+    const rtxDev = LocalInferenceDeviceIdSchema.make("cuda:0")
+    const quadroDev = LocalInferenceDeviceIdSchema.make("vulkan:1")
+    const vramRtx = LocalInferenceMemoryDomainIdSchema.make("vram-rtx")
+    const vramQuadro = LocalInferenceMemoryDomainIdSchema.make("vram-quadro")
+    const sys = LocalInferenceMemoryDomainIdSchema.make("system")
+    const mixedHw: LocalInferenceHardware = {
+      platform: "Windows",
+      architecture: "X64",
+      productName: Option.none(),
+      identity: { _tag: "Unavailable", formFactor: "Desktop" },
+      processor: Option.some("AMD Ryzen 9"),
+      chipCores: 12,
+      logicalCpus: 24,
+      cpuPoolCores: 12,
+      totalSystemMemoryBytes: 64 * GiB,
+      accelerators: [
+        { acceleratorId: rtxUuid, name: "NVIDIA GeForce RTX 3060", executors: [{ deviceId: rtxDev, backend: "cuda", memoryDomainIds: [vramRtx] }] },
+        { acceleratorId: quadroUuid, name: "Quadro P5000", executors: [{ deviceId: quadroDev, backend: "vulkan", memoryDomainIds: [vramQuadro] }] },
+      ],
+      activeDeviceId: rtxDev,
+      activeDeviceIds: [rtxDev],
+      deviceSelectionMode: "automatic",
+      memoryDomains: [
+        { memoryDomainId: sys, kind: "System", totalBytes: 64 * GiB, availableBytes: Option.some(48 * GiB) },
+        { memoryDomainId: vramRtx, kind: "PhysicalDevice", totalBytes: 12 * GiB, availableBytes: Option.some(11 * GiB), physicalDeviceId: rtxUuid },
+        { memoryDomainId: vramQuadro, kind: "PhysicalDevice", totalBytes: 16 * GiB, availableBytes: Option.some(15 * GiB), physicalDeviceId: quadroUuid },
+      ],
+      modelStorage: Option.some({ freeBytes: 500 * GiB }),
+    }
+
+    const metas = buildMemoryLimitDomains(mixedHw, {})
+    const allGpuIds = [rtxDev as string, quadroDev as string]
+    const appliedAuto: MemoryLimitsDraftState = {
+      gpuSelectionMode: "automatic",
+      enabledGpuDeviceIds: [rtxDev as string],
+      maxBytesByDomain: { [vramRtx]: null, [vramQuadro]: null, [sys]: null },
+    }
+
+    // Enabling GPU 2 (Quadro P5000 on Vulkan) must send custom mode with BOTH
+    // GPUs instead of falling back to automatic (which would drop GPU 2 again).
+    const enabledBoth = toggleGpuInDraft(appliedAuto, appliedAuto, quadroDev as string, true)
+    expect(enabledBoth.gpuSelectionMode).toBe("custom")
+    expect(enabledBoth.enabledGpuDeviceIds).toEqual([rtxDev, quadroDev])
+    expect(planMemoryLimitsApply(enabledBoth, appliedAuto, metas, {})).toEqual({
+      gpuDevices: { mode: "custom", deviceIds: [rtxDev, quadroDev] },
+    })
+
+    // Toggling GPU 2 back off before applying restores unedited Automatic state.
+    const reverted = toggleGpuInDraft(enabledBoth, appliedAuto, quadroDev as string, false)
+    expect(reverted.gpuSelectionMode).toBe("automatic")
+    expect(planMemoryLimitsApply(reverted, appliedAuto, metas, {})).toEqual({})
+
+    // When already in custom mode with both GPUs enabled, Reset to Auto must
+    // still emit `{ mode: "automatic", deviceIds: [] }`.
+    const appliedCustomBoth: MemoryLimitsDraftState = {
+      gpuSelectionMode: "custom",
+      enabledGpuDeviceIds: [rtxDev as string, quadroDev as string],
+      maxBytesByDomain: { [vramRtx]: null, [vramQuadro]: null, [sys]: null },
+    }
+    const resetDraft = resetDraftToAuto(metas, appliedCustomBoth, allGpuIds)
+    expect(resetDraft.gpuSelectionMode).toBe("automatic")
+    expect(planMemoryLimitsApply(resetDraft, appliedCustomBoth, metas, {})).toEqual({
+      gpuDevices: { mode: "automatic", deviceIds: [] },
+      memoryLimits: {},
+    })
+  })
+
+  it("migrates single-GPU per-device reserveBytes onto vram and removes devices[id] so slider edits cannot be shadowed (#975)", () => {
+    const gpuUuid = "uuid:11111111111111111111111111111111"
+    const singleGpuMetas = [
+      {
+        domainId: "gpu-0",
+        kind: "PhysicalDevice" as const,
+        label: "NVIDIA GeForce RTX 4060 Ti",
+        shortLabel: "RTX 4060 Ti",
+        systemLabel: "display & system",
+        totalBytes: 16 * GiB,
+        bounds: computeSliderBounds(16 * GiB, "PhysicalDevice"),
+        gpuIndex: 0,
+        gpuDeviceId: "cuda:0",
+        physicalDeviceId: gpuUuid,
+        appliedActive: true,
+        appliedMaxBytes: 10 * GiB,
+        appliedReserveBytes: 2 * GiB,
+      },
+      {
+        domainId: "host",
+        kind: "System" as const,
+        label: "System RAM",
+        shortLabel: "System RAM",
+        systemLabel: "Linux & other apps",
+        totalBytes: 64 * GiB,
+        bounds: computeSliderBounds(64 * GiB, "System"),
+        appliedActive: true,
+        appliedMaxBytes: null,
+        appliedReserveBytes: null,
+      },
+    ]
+
+    // CLI set both maxBytes and reserveBytes on --device 1; editing the Desktop slider to 12 GiB
+    // must migrate reserveBytes onto vram and delete devices[gpuUuid] completely.
+    expect(
+      buildMemoryLimitsPayload(
+        singleGpuMetas,
+        { devices: { [gpuUuid]: { maxBytes: 10 * GiB, reserveBytes: 2 * GiB } } },
+        { "gpu-0": 12 * GiB, host: null },
+      ),
+    ).toEqual({
+      vram: { maxBytes: 12 * GiB, reserveBytes: 2 * GiB },
+    })
+
+    // Reserve-only per-device override from CLI: editing slider to 12 GiB migrates reserve and removes devices[gpuUuid].
+    expect(
+      buildMemoryLimitsPayload(
+        singleGpuMetas,
+        { devices: { [gpuUuid]: { reserveBytes: 2 * GiB } } },
+        { "gpu-0": 12 * GiB, host: null },
+      ),
+    ).toEqual({
+      vram: { maxBytes: 12 * GiB, reserveBytes: 2 * GiB },
+    })
+
+    // Existing vram.reserveBytes takes precedence over migrating devices[gpuUuid].reserveBytes, and devices[gpuUuid] is still removed.
+    expect(
+      buildMemoryLimitsPayload(
+        singleGpuMetas,
+        {
+          vram: { maxBytes: 14 * GiB, reserveBytes: 1 * GiB },
+          devices: { [gpuUuid]: { maxBytes: 10 * GiB, reserveBytes: 2 * GiB } },
+        },
+        { "gpu-0": 12 * GiB, host: null },
+      ),
+    ).toEqual({
+      vram: { maxBytes: 12 * GiB, reserveBytes: 1 * GiB },
+    })
+
+    // Clearing the slider back to Auto migrates reserveBytes onto vram and removes devices[gpuUuid].
+    expect(
+      buildMemoryLimitsPayload(
+        singleGpuMetas,
+        { devices: { [gpuUuid]: { maxBytes: 10 * GiB, reserveBytes: 2 * GiB } } },
+        { "gpu-0": null, host: null },
+      ),
+    ).toEqual({
+      vram: { reserveBytes: 2 * GiB },
     })
   })
 })

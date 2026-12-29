@@ -231,8 +231,8 @@ impl WeightOperand {
         let storage = registry::representation_info(registry::storage_of(element));
         let kernels = components::resolve(tier, storage.id)?;
         let coarse_kernels = match info.representation {
-            "el6" => Some("el4p2"),
-            "el8" => Some("el4p4"),
+            "el5" | "el6" | "el7" | "el8" | "el8_legacy" => Some("el4p4"),
+            "el6_legacy" => Some("el4p2"),
             _ => None,
         }
         .map(|base_repr| {
@@ -628,6 +628,13 @@ impl<'a> Weights<'a> {
     /// ([`Weights::tile_q8`]): packed integer codes.
     pub fn tiled(&self) -> bool {
         self.quantized && self.kernels.tiled()
+    }
+
+    /// Whether these weights use an Elastic Trellis representation
+    /// (`el4p1..4`, `el6`, `el8`).
+    #[inline(always)]
+    pub fn is_trellis(&self) -> bool {
+        self.kernels.is_trellis()
     }
 
     /// `out[a n + r] = (row first + r) · activation a` for `n = out.len() /

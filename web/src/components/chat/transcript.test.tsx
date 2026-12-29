@@ -29,7 +29,7 @@ const ran = (id: string, command: string): ToolCallEntry => ({
     outcome: {
       _tag: "completed",
       content: [],
-      details: Option.some({ _tag: "command", workdir: Option.some("/u"), exitCode: Option.some(0), signal: Option.none(), durationMs: 1, timedOut: false }),
+      details: Option.some({ _tag: "command", workdir: Option.some("/u"), exitCode: Option.some(0), signal: Option.none(), durationMs: 1, timedOut: false, timeoutMs: Option.none() }),
     },
   }),
 })
@@ -212,6 +212,32 @@ describe("the transcript's activity rows and footer", () => {
     expect(stopped).not.toContain("Couldn&#x27;t summarize")
     expect(failed).toContain("Couldn&#x27;t summarize the earlier conversation")
   })
+
+  it("renders tool-limit pause notices with the configured limit and falls back to 100 for legacy entries", () => {
+    const custom250 = render([
+      user("u1", 0),
+      { _tag: "notice", time: 1, turnId: "t1" as never, kind: "tool_limit", toolCallLimit: Option.some(250) },
+    ])
+    expect(custom250).toContain("Paused after 250 tool calls. Send a message to continue.")
+
+    const custom5 = render([
+      user("u1", 0),
+      { _tag: "notice", time: 1, turnId: "t1" as never, kind: "tool_limit", toolCallLimit: Option.some(5) },
+    ])
+    expect(custom5).toContain("Paused after 5 tool calls. Send a message to continue.")
+
+    const singular = render([
+      user("u1", 0),
+      { _tag: "notice", time: 1, turnId: "t1" as never, kind: "tool_limit", toolCallLimit: Option.some(1) },
+    ])
+    expect(singular).toContain("Paused after 1 tool call. Send a message to continue.")
+
+    const legacy = render([
+      user("u1", 0),
+      { _tag: "notice", time: 1, turnId: "t1" as never, kind: "tool_limit", toolCallLimit: Option.none() },
+    ])
+    expect(legacy).toContain("Paused after 100 tool calls. Send a message to continue.")
+  })
 })
 
 describe("ToolLineRow preserves every recorded block, saved spill, interrupted/failed output, and multi-file change (Findings 2 & 6)", () => {
@@ -387,5 +413,115 @@ describe("ToolLineRow preserves every recorded block, saved spill, interrupted/f
     expect(exactHtml).toContain("chat-tool-diff")
     expect(exactHtml).toContain("return a - b")
     expect(exactHtml).toContain("return a * b")
+  })
+
+  it("shows timeout and duration info for timed-out, custom-timeout, and empty-output shell calls instead of blank details", () => {
+    const timedOutEmpty: ToolCallEntry = {
+      id: "c-to-empty" as never,
+      name: "shell",
+      input: JSON.stringify({ command: "sleep 300" }),
+      started: Option.some(0),
+      end: Option.some({
+        time: 120_100,
+        outcome: {
+          _tag: "completed",
+          content: [],
+          details: Option.some({
+            _tag: "command",
+            workdir: Option.some("/u"),
+            exitCode: Option.none(),
+            signal: Option.none(),
+            durationMs: 120_100,
+            timedOut: true,
+            timeoutMs: Option.some(120_000),
+          }),
+        },
+      }),
+    }
+    const timedOutHtml = renderOpen(timedOutEmpty)
+    expect(timedOutHtml).toContain("timed out after 120s")
+    expect(timedOutHtml).toContain("Timed out after 120s limit. Took 120.1s.")
+
+    const legacySubSecond: ToolCallEntry = {
+      id: "c-to-ms" as never,
+      name: "shell",
+      input: JSON.stringify({ command: "sleep 5", timeout: 180 }),
+      started: Option.some(0),
+      end: Option.some({
+        time: 185,
+        outcome: {
+          _tag: "completed",
+          content: [{ _tag: "text", text: "partial stdout", saved: Option.none(), truncated: Option.none() }],
+          details: Option.some({
+            _tag: "command",
+            workdir: Option.some("/u"),
+            exitCode: Option.none(),
+            signal: Option.none(),
+            durationMs: 185,
+            timedOut: true,
+            timeoutMs: Option.some(180),
+          }),
+        },
+      }),
+    }
+    const legacyMsHtml = renderOpen(legacySubSecond)
+    expect(legacyMsHtml).toContain("timed out after 180ms")
+    expect(legacyMsHtml).toContain("Timed out after 180ms limit. Took 185ms.")
+    expect(legacyMsHtml).toContain("partial stdout")
+
+    const legacyNone: ToolCallEntry = {
+      id: "c-to-none" as never,
+      name: "shell",
+      input: JSON.stringify({ command: "sleep 300" }),
+      started: Option.some(0),
+      end: Option.some({
+        time: 120_100,
+        outcome: {
+          _tag: "completed",
+          content: [],
+          details: Option.some({
+            _tag: "command",
+            workdir: Option.some("/u"),
+            exitCode: Option.none(),
+            signal: Option.none(),
+            durationMs: 120_100,
+            timedOut: true,
+            timeoutMs: Option.none(),
+          }),
+        },
+      }),
+    }
+    const legacyNoneHtml = renderOpen(legacyNone)
+    expect(legacyNoneHtml).toContain(">timed out</span>")
+    expect(legacyNoneHtml).toContain("Timed out. Took 120.1s.")
+
+    const customTimeout: ToolCallEntry = {
+      id: "c-custom-to" as never,
+      name: "shell",
+      input: JSON.stringify({ command: "make build", timeoutSeconds: 300 }),
+      started: Option.some(0),
+      end: Option.some({
+        time: 4_200,
+        outcome: {
+          _tag: "completed",
+          content: [{ _tag: "text", text: "Build succeeded", saved: Option.none(), truncated: Option.none() }],
+          details: Option.some({
+            _tag: "command",
+            workdir: Option.some("/u"),
+            exitCode: Option.some(0),
+            signal: Option.none(),
+            durationMs: 4_200,
+            timedOut: false,
+            timeoutMs: Option.some(300_000),
+          }),
+        },
+      }),
+    }
+    const customHtml = renderOpen(customTimeout)
+    expect(customHtml).toContain("Took 4.2s (300s timeout).")
+    expect(customHtml).toContain("Build succeeded")
+
+    const emptyOkHtml = renderOpen(ran("c-empty-ok", "mkdir -p dist"))
+    expect(emptyOkHtml).toContain("No output. Took 1ms.")
   })
 })

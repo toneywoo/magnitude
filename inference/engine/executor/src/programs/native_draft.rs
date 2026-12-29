@@ -93,7 +93,7 @@ use magnitude_kernels::{
     draft_convolve_residual, draft_convolve_residual_norm, draft_gated_rows, draft_select_chain,
     draft_top_k, embedding_rows, place_logits_rows, post_norm_residual, project_rows,
     project_segments, readout_features_rows, readout_project_rows, repeat_rows, sample_rows,
-    shape_rows, shortlist_token_rows, token_confidence, widen_rows,
+    select_compact_rows, shape_rows, shortlist_token_rows, token_confidence, widen_rows,
 };
 use magnitude_state::LayerRef;
 use seismic::{
@@ -455,11 +455,13 @@ pub(crate) struct DraftGraphEntries<'a, G: GraphDraft + 'a> {
 
 /// Separate-draft 2-bit shortlist readout stages: output-norm feature
 /// extraction, coarse vocabulary projection, top-64 candidate selection,
-/// global token ID extraction, and exact-score scatter into full logits.
+/// global token ID extraction, compact selection (unshaped DFlash), and
+/// exact-score scatter into full logits.
 pub(crate) struct DraftShortlistEntries<'a, G: GraphDraft + 'a> {
     pub coarse: G::Ranged<'a, readout_project_rows::Entry>,
     pub selection: G::Binding<'a, draft_top_k::Entry>,
     pub rows: G::Binding<'a, shortlist_token_rows::Entry>,
+    pub compact_select: G::Binding<'a, select_compact_rows::Entry>,
     pub placement: G::Binding<'a, place_logits_rows::Entry>,
 }
 
@@ -670,6 +672,7 @@ impl<'a> DraftGraphEntries<'a, NativeGraph> {
                 coarse: &shortlist.coarse,
                 selection: &shortlist.selection,
                 rows: &shortlist.rows,
+                compact_select: &shortlist.compact_select,
                 placement: &shortlist.placement,
             }),
             shape: &draft.shape,
@@ -1221,6 +1224,7 @@ impl CheckedDraftEntries {
                 coarse: G::bind_ranged(&shortlist.coarse[..]),
                 selection: G::bind(&shortlist.none[..]),
                 rows: G::bind(&shortlist.none[..]),
+                compact_select: G::bind(&shortlist.none[..]),
                 placement: G::bind(&shortlist.none[..]),
             }),
             shape: G::bind(&self.selection[..]),
@@ -1538,6 +1542,7 @@ struct DraftModelTopology {
     /// The draft's element assignments.
     entries: CheckedDraftEntries,
     token_scope: WeightScope,
+    embedding_rht_mode: u64,
     /// The vocabulary projection as stored: the packed projection, or the
     /// planes of a scope another reader selected a class of
     /// (`ModelLoadPlan::finalize_readout`), read through their full pass.
@@ -1763,6 +1768,7 @@ impl<'d> DraftSplit<'d> {
             streams: streams_topology,
             entries: checked_entries,
             token_scope: token_table(draft).scope,
+            embedding_rht_mode: plan.embedding().rht_mode(),
             projection: readout::HeadPlans::of(
                 load,
                 match draft.output {
@@ -2708,16 +2714,47 @@ struct BlockPass<'r, 'a, G: GraphDraft + 'a> {
     outputs: u64,
 }
 
+/// Readout logits as either full `[outputs, V]` or compact `[outputs, S]`
+/// shortlist scores + canonical token IDs (bypassing `[outputs, V]` scatter
+/// when unshaped `DFlash` selects directly via `select_compact_rows`).
+enum ReadoutLogits {
+    Full(WorkflowTensor),
+    Compact {
+        scores: WorkflowTensor,
+        token_rows: WorkflowTensor,
+    },
+}
+
+impl ReadoutLogits {
+    fn full(&self) -> &WorkflowTensor {
+        match self {
+            Self::Full(logits) => logits,
+            Self::Compact { .. } => panic!("full logits requested for compact shortlist readout"),
+        }
+    }
+
+    fn full_mut(&mut self) -> &mut WorkflowTensor {
+        match self {
+            Self::Full(logits) => logits,
+            Self::Compact { .. } => panic!("full logits requested for compact shortlist readout"),
+        }
+    }
+}
+
 /// A drafting class's readout: its block's last residual, output-normed and
 /// projected to logits over the readout vocabulary, and where its
 /// selections are written.
 struct BlockReadout {
     residual: WorkflowTensor,
     output_norm: WorkflowTensor,
+    /// Pre-computed output-normed features `[outputs, hidden]` when the readout
+    /// already materialized them (shortlist or external-RHT paths), reused by
+    /// `DFlash2` / `LiLiCorr` to avoid a duplicate `readout_features_rows` pass.
+    features: Option<WorkflowTensor>,
     /// The block row of each projected row.
     head_rows: NativePort,
-    /// The projected rows' logits.
-    logits: WorkflowTensor,
+    /// The projected rows' logits (full `[outputs, V]` or compact shortlist).
+    logits: ReadoutLogits,
     /// The selections `[proposals · slots, 2]`, step-major.
     result: NativePort,
     /// Weights whose rows are vocabulary entries of the readout, bound to
@@ -2850,8 +2887,14 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
         step_inputs: &mut Option<StepInputs>,
     ) -> Result<(BlockPorts, WorkflowTensor), GraphError> {
         // The block's tokens are the host's (`BoundDraftGraphs::embedding`).
-        let mut table =
-            GatheredTable::of(graph, &self.numbers.weights, self.model.token_scope, WeightKind::Embedding, weights)?;
+        let mut table = GatheredTable::of(
+            graph,
+            &self.numbers.weights,
+            self.model.token_scope,
+            WeightKind::Embedding,
+            weights,
+            constants,
+        )?;
         // The empty directory: every table this graph gathers, it gathers by
         // the host's rows or the rows of a table held whole (`gathered_table`).
         let direct = table.by_rows(graph, constants)?;
@@ -2908,12 +2951,20 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
     ) -> Result<(NativePort, WorkflowTensor, Vec<LayerPorts>), GraphError> {
         let (entries, numbers, planned) = (self.entries, self.numbers, &self.numbers.weights);
         let (hidden, rows, block_rows, epsilon) = (&numbers.hidden, self.rows, self.class.block_rows, self.epsilon);
+        let rht_tag = GraphConstant::empty_of(
+            graph,
+            Element::i32(),
+            &[0, self.model.embedding_rht_mode],
+            constants,
+        )?;
         let embedding_dims = [
             ("M", Dim::from(rows)),
             ("V", table.rows.clone()),
             ("D", hidden.clone()),
             ("R", direct.shape[0].clone()),
             ("F", direct.shape[1].clone()),
+            ("WS", table.scale_extent.clone()),
+            ("RHT", Dim::from(self.model.embedding_rht_mode)),
         ];
         let tokens = graph.input_for(entries.embedding, "tokens", &embedding_dims)?;
         let embedded = graph
@@ -2924,6 +2975,8 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                     table: (&table.table).into(),
                     tokens: tokens.tensor().into(),
                     directory: (&direct.tensor).into(),
+                    table_scale: (&table.scale).into(),
+                    rht: (&rht_tag).into(),
                     scale: self.embedding_scale,
                     normalize: 0.into(),
                     epsilon,
@@ -3330,7 +3383,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                 constants: &mut *constants,
             },
         )?;
-        let (head_rows, logits) = if let Some(shortlist) = &entries.shortlist {
+        let (head_rows, features, logits) = if let Some(shortlist) = &entries.shortlist {
             let features_entry = entries
                 .projection_features
                 .ok_or("draft shortlist readout missing readout_features_rows entry")?;
@@ -3494,22 +3547,30 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                 constants,
             )?
             .logits;
-            let placement_dims = [
-                ("M", Dim::from(outputs)),
-                ("V", vocabulary.clone()),
-                ("S", k),
-            ];
-            let mut placed = graph.local_for(shortlist.placement, "logits", &placement_dims)?;
-            graph.enqueue(
-                shortlist.placement,
-                &placement_dims,
-                place_logits_rows::WorkflowArgs {
-                    scores: (&compact).into(),
-                    token_rows: (&token_rows).into(),
-                    logits: placed.tensor_mut().into(),
-                },
-            )?;
-            (head_rows, placed.tensor().clone())
+            let logits = if matches!(self.method, BlockMethod::DFlash) && !self.class.shaped {
+                ReadoutLogits::Compact {
+                    scores: compact,
+                    token_rows,
+                }
+            } else {
+                let placement_dims = [
+                    ("M", Dim::from(outputs)),
+                    ("V", vocabulary.clone()),
+                    ("S", k),
+                ];
+                let mut placed = graph.local_for(shortlist.placement, "logits", &placement_dims)?;
+                graph.enqueue(
+                    shortlist.placement,
+                    &placement_dims,
+                    place_logits_rows::WorkflowArgs {
+                        scores: (&compact).into(),
+                        token_rows: (&token_rows).into(),
+                        logits: placed.tensor_mut().into(),
+                    },
+                )?;
+                ReadoutLogits::Full(placed.tensor().clone())
+            };
+            (head_rows, Some(features), logits)
         } else if let Some(basis) = self
             .model
             .projection_input_basis
@@ -3575,7 +3636,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                 constants,
             )?
             .logits;
-            (head_rows, logits)
+            (head_rows, Some(features), ReadoutLogits::Full(logits))
         } else {
             let fused_projection_rht = self
                 .model
@@ -3625,11 +3686,11 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                 constants,
             )?
             .logits;
-            (head_rows, logits)
+            (head_rows, None, ReadoutLogits::Full(logits))
         };
         let result =
             graph.local_for(entries.sample, "result", &[("M", Dim::from(selected)), ("V", vocabulary.clone())])?;
-        Ok(BlockReadout { residual, output_norm, head_rows, logits, result, leading })
+        Ok(BlockReadout { residual, output_norm, features, head_rows, logits, result, leading })
     }
 
     /// Each proposal's probability under the logits it was sampled from,
@@ -3683,8 +3744,9 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                         direct,
                         residual: &projected.residual,
                         output_norm: &projected.output_norm,
+                        features: projected.features.as_ref(),
                         head_rows: projected.head_rows.tensor(),
-                        logits: &projected.logits,
+                        logits: projected.logits.full(),
                         result: projected.result.tensor(),
                         rows: self.rows,
                         slots,
@@ -3713,13 +3775,15 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                         topology: self.reals.arguments((*topology).clone()),
                         widths: *widths,
                         table,
+                        embedding_rht_mode: self.model.embedding_rht_mode,
                         conditioning: self.conditioning,
                         entry_rows: self.entry_rows,
                         fusion_norm: self.fusion_norm,
                         residual: &projected.residual,
                         output_norm: &projected.output_norm,
+                        features: projected.features.as_ref(),
                         head_rows: projected.head_rows.tensor(),
-                        logits: &projected.logits,
+                        logits: projected.logits.full(),
                         result: projected.result.tensor(),
                         rows: self.rows,
                         slots,
@@ -3746,7 +3810,8 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
         }
     }
 
-    /// DFlash's selection: every proposal from its own row's logits.
+    /// DFlash's selection: every proposal from its own row's logits (or
+    /// directly from compact shortlist scores when unshaped).
     fn dflash(
         &self,
         graph: &mut G,
@@ -3757,13 +3822,48 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
         let (outputs, vocabulary) = (self.outputs, &self.numbers.vocabulary);
         let mut all = projected.result.tensor().slice_leading(0, outputs);
         let mut all_confidence = confidence.slice_leading(0, outputs);
-        let identity = GraphConstant::identity(graph, outputs)?;
         let inputs = readout::selection_inputs(graph, self.entries.sample, &Dim::from(outputs), vocabulary)?;
+        if let ReadoutLogits::Compact { scores, token_rows } = &projected.logits {
+            let shortlist = self
+                .entries
+                .shortlist
+                .as_ref()
+                .ok_or("compact shortlist selection missing shortlist entries")?;
+            let select_dims = [
+                ("M", Dim::from(outputs)),
+                ("W", (vocabulary + 31u64) / 32u64),
+                ("S", Dim::from(crate::shortlist::SHORTLIST_K)),
+            ];
+            graph.enqueue(
+                shortlist.compact_select,
+                &select_dims,
+                select_compact_rows::WorkflowArgs {
+                    scores: scores.into(),
+                    token_rows: token_rows.into(),
+                    mask: inputs.mask.tensor().into(),
+                    constrained: inputs.constrained.tensor().into(),
+                    draws: inputs.draws.tensor().into(),
+                    result: (&mut all).into(),
+                    confidence: (&mut all_confidence).into(),
+                },
+            )?;
+            return Ok((
+                SelectionPorts {
+                    shaping: None,
+                    constrained: inputs.constrained,
+                    mask: inputs.mask,
+                    draws: inputs.draws,
+                    temperature: inputs.temperature,
+                },
+                confidence,
+            ));
+        }
+        let identity = GraphConstant::identity(graph, outputs)?;
         let selection = readout::select(
             graph,
             self.selection_entries(),
             vocabulary,
-            &mut projected.logits,
+            projected.logits.full_mut(),
             None,
             identity.port().tensor(),
             &Dim::from(outputs),
@@ -3803,12 +3903,17 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
         let markov_role = WeightRole { scope: WeightScope::Draft, kind: WeightKind::MarkovProjection };
         // Its bias adds one logit per readout vocabulary row.
         let markov_projection = leading_port(graph, planned, markov_role, vocabulary, rank, &mut projected.leading)?;
+        let empty_scale = GraphConstant::absent(graph, constants)?;
+        let empty_scale_tensor = empty_scale.tensor().clone();
+        let zero_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0], constants)?;
         let memory_dims = [
             ("M", Dim::from(slots)),
             ("V", markov_table_rows),
             ("D", rank.clone()),
             ("R", direct.shape[0].clone()),
             ("F", direct.shape[1].clone()),
+            ("WS", Dim::from(0)),
+            ("RHT", Dim::from(0)),
         ];
         let anchors = graph.input_for(chain.embedding, "tokens", &memory_dims)?;
         // The projection's packing bound (a bound of all its rows bounds
@@ -3838,6 +3943,8 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                         table: (&markov_table).into(),
                         tokens: (&previous).into(),
                         directory: (&direct.tensor).into(),
+                        table_scale: (&empty_scale_tensor).into(),
+                        rht: (&zero_rht).into(),
                         scale: 1.0.into(),
                         normalize: 0.into(),
                         epsilon: self.epsilon,
@@ -3859,7 +3966,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                         ("DB", markov_bound.extent.clone()),
                     ],
                     dense_output::WorkflowArgs {
-                        residual: (&projected.logits).into(),
+                        residual: projected.logits.full().into(),
                         inject: (&inject).into(),
                         product: (&memory).into(),
                         down_weight: (&markov_projection).into(),
@@ -3906,7 +4013,9 @@ fn project_planned<'a, G: GraphDraft + 'a>(
     (weight, operands): (&WorkflowTensor, &WeightOperands),
     source: seismic::WorkflowTensorRef<'_>,
     (rows, inputs, outputs): (Dim, Dim, Dim),
+    constants: &mut Vec<GraphConstant>,
 ) -> Result<WorkflowTensor, GraphError> {
+    let no_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0u64], constants)?;
     graph
         .enqueue(
             G::pick(entry, &rows),
@@ -3917,12 +4026,14 @@ fn project_planned<'a, G: GraphDraft + 'a>(
                 ("N", outputs),
                 ("WS", operands.scale.extent.clone()),
                 ("WB", operands.bound.extent.clone()),
+                ("RHT", Dim::from(0u64)),
             ],
             project_rows::WorkflowArgs {
                 source,
                 weight: weight.into(),
                 weight_scale: (&operands.scale.tensor).into(),
                 weight_bound: (&operands.bound.tensor).into(),
+                rht: (&no_rht).into(),
             },
         )
         .map(|projected| projected.value)
@@ -3943,7 +4054,7 @@ fn project_role<'a, G: GraphDraft + 'a>(
 ) -> Result<WorkflowTensor, GraphError> {
     let weight_tensor = weight(graph, planned, scope, kind, weights)?;
     let operands = WeightOperands::planned(graph, planned, WeightRole { scope, kind }, weights, constants)?;
-    project_planned(graph, entry, (&weight_tensor, &operands), source, dims)
+    project_planned(graph, entry, (&weight_tensor, &operands), source, dims, constants)
 }
 
 /// One convolved draft layer of the block pass and what it reads.
@@ -4026,11 +4137,19 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
     // packing bound: the attention's through its loaded weights and
     // operands, the rest loading theirs.
     let project_attention = |graph: &mut G,
+                             constants: &mut Vec<GraphConstant>,
                              entry: G::Ranged<'a, project_rows::Entry>,
                              operand: &crate::programs::native_target_graph::PackedWeight,
                              source: seismic::WorkflowTensorRef<'_>,
                              (inputs, outputs): (Dim, Dim)| {
-        project_planned(graph, entry, (&operand.weight, &operand.operands), source, (rows.clone(), inputs, outputs))
+        project_planned(
+            graph,
+            entry,
+            (&operand.weight, &operand.operands),
+            source,
+            (rows.clone(), inputs, outputs),
+            constants,
+        )
     };
     let project = |graph: &mut G,
                    weights: &mut Vec<(WeightPort, NativePort)>,
@@ -4238,6 +4357,7 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
         ConvolvedQkvEntries::Separate { query, key, value } => (
             project_attention(
                 graph,
+                constants,
                 query,
                 &attention.query,
                 qkv_source(rht.query).into(),
@@ -4245,6 +4365,7 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
             )?,
             project_attention(
                 graph,
+                constants,
                 key,
                 key_weight,
                 qkv_source(rht.key).into(),
@@ -4252,6 +4373,7 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
             )?,
             project_attention(
                 graph,
+                constants,
                 value,
                 value_weight,
                 qkv_source(rht.value).into(),
@@ -4310,6 +4432,7 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
     };
     let output = project_attention(
         graph,
+        constants,
         entries.output,
         attention.output.as_ref().ok_or("draft block output weight is absent")?,
         match output_source.as_ref() {
@@ -4387,6 +4510,7 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
                         ("GB", gate_ops.bound.extent.clone()),
                         ("UB", up_ops.bound.extent.clone()),
                         ("LB", Dim::from(0)),
+                        ("RHT", Dim::from(0u64)),
                     ],
                     dense_expand::WorkflowArgs {
                         residual: (&convolved).into(),
@@ -4401,6 +4525,7 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
                         gate_bound: (&gate_ops.bound.tensor).into(),
                         up_bound: (&up_ops.bound.tensor).into(),
                         glu_limit: (&crate::operators::glu_limit(layer.rows_map, None)).into(),
+                        rht: (&crate::operators::rht_mode(layer.rows_map, 0)).into(),
                     },
                 )?
                 .value
@@ -4552,6 +4677,9 @@ struct SelectorPath<'t> {
     direct: &'t RowDirectory,
     residual: &'t WorkflowTensor,
     output_norm: &'t WorkflowTensor,
+    /// Pre-computed output-normed features `[outputs, hidden]`, if already
+    /// materialized by the readout path.
+    features: Option<&'t WorkflowTensor>,
     /// The block row of each proposal, step-major.
     head_rows: &'t WorkflowTensor,
     /// The proposing rows' readout logits `[outputs, readout_vocabulary]`.
@@ -4641,24 +4769,27 @@ fn selector_path<'a, G: GraphDraft + 'a>(
     )?;
     let candidates = candidates.tensor().clone();
     let unary = unary.tensor().clone();
-    let features = graph
-        .enqueue(
-            entries.features,
-            &[
-                ("M", Dim::from(path.rows)),
-                ("O", Dim::from(outputs)),
-                ("D", hidden.clone()),
-                ("PT", Dim::from(1)),
-                ("NM", hidden.clone()),
-            ],
-            readout_features_rows::WorkflowArgs {
-                hidden: (&path.residual.reshape(&[&Dim::from(path.rows), &Dim::from(1), hidden])).into(),
-                norm: path.output_norm.into(),
-                out_rows: path.head_rows.into(),
-                epsilon: path.epsilon,
-            },
-        )?
-        .value;
+    let features = match path.features {
+        Some(features) => features.clone(),
+        None => graph
+            .enqueue(
+                entries.features,
+                &[
+                    ("M", Dim::from(path.rows)),
+                    ("O", Dim::from(outputs)),
+                    ("D", hidden.clone()),
+                    ("PT", Dim::from(1)),
+                    ("NM", hidden.clone()),
+                ],
+                readout_features_rows::WorkflowArgs {
+                    hidden: (&path.residual.reshape(&[&Dim::from(path.rows), &Dim::from(1), hidden])).into(),
+                    norm: path.output_norm.into(),
+                    out_rows: path.head_rows.into(),
+                    epsilon: path.epsilon,
+                },
+            )?
+            .value,
+    };
     let hidden_operands = WeightOperands::planned(
         graph,
         planned,
@@ -4693,7 +4824,11 @@ fn selector_path<'a, G: GraphDraft + 'a>(
         (&selector_hidden, &hidden_operands),
         selector_source.into(),
         (Dim::from(outputs), hidden.clone(), rank.clone()),
+        constants,
     )?;
+    let empty_scale = GraphConstant::absent(graph, constants)?;
+    let empty_scale_tensor = empty_scale.tensor().clone();
+    let zero_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0], constants)?;
     let successors = graph
         .enqueue(
             entries.successor,
@@ -4703,11 +4838,15 @@ fn selector_path<'a, G: GraphDraft + 'a>(
                 ("D", rank.clone()),
                 ("R", path.direct.shape[0].clone()),
                 ("F", path.direct.shape[1].clone()),
+                ("WS", Dim::from(0)),
+                ("RHT", Dim::from(0)),
             ],
             embedding_rows::WorkflowArgs {
                 table: (&successor_codes).into(),
                 tokens: (&candidates).into(),
                 directory: (&path.direct.tensor).into(),
+                table_scale: (&empty_scale_tensor).into(),
+                rht: (&zero_rht).into(),
                 scale: 1.0.into(),
                 normalize: 0.into(),
                 epsilon: path.epsilon,
@@ -4745,12 +4884,16 @@ struct CorrectorPath<'t> {
     widths: &'t CorrectorNumbers<Dim>,
     /// The block's token table, which the candidates' embeddings gather.
     table: &'t mut GatheredTable,
+    embedding_rht_mode: u64,
     /// The entry rows' F32 conditioning `[entry_rows, hidden]`.
     conditioning: &'t WorkflowTensor,
     entry_rows: &'t Dim,
     fusion_norm: &'t WorkflowTensor,
     residual: &'t WorkflowTensor,
     output_norm: &'t WorkflowTensor,
+    /// Pre-computed output-normed features `[outputs, hidden]`, if already
+    /// materialized by the readout path.
+    features: Option<&'t WorkflowTensor>,
     /// The block row of every mask row, slot-major.
     head_rows: &'t WorkflowTensor,
     /// The mask rows' readout logits `[slots · mask_rows, readout_vocabulary]`.
@@ -5001,7 +5144,18 @@ fn correct_candidates<'a, G: GraphDraft + 'a>(
     // The candidates' token rows (rows the device selects, a landed read of
     // a table with landing slots): their embeddings, projected into the
     // corrector width unless it is the draft's.
-    let (gathered, table_rows) = (path.table.table.clone(), path.table.rows.clone());
+    let (gathered, table_rows, table_scale, scale_extent) = (
+        path.table.table.clone(),
+        path.table.rows.clone(),
+        path.table.scale.clone(),
+        path.table.scale_extent.clone(),
+    );
+    let rht_tag = GraphConstant::empty_of(
+        graph,
+        Element::i32(),
+        &[0, path.embedding_rht_mode],
+        constants,
+    )?;
     let (embedded, landed) = path.table.read_selected(
         graph,
         planned,
@@ -5020,11 +5174,15 @@ fn correct_candidates<'a, G: GraphDraft + 'a>(
                     ("D", hidden.clone()),
                     ("R", directory.shape[0].clone()),
                     ("F", directory.shape[1].clone()),
+                    ("WS", scale_extent.clone()),
+                    ("RHT", Dim::from(path.embedding_rht_mode)),
                 ],
                 embedding_rows::WorkflowArgs {
                     table: (&gathered).into(),
                     tokens: (&candidates).into(),
                     directory: (&directory.tensor).into(),
+                    table_scale: (&table_scale).into(),
+                    rht: (&rht_tag).into(),
                     scale: path.embedding_scale,
                     normalize: 0.into(),
                     epsilon,
@@ -5074,25 +5232,29 @@ fn correct_candidates<'a, G: GraphDraft + 'a>(
         }
     };
 
-    // The mask rows' pass rows.
-    let pass_rows = graph
-        .enqueue(
-            entries.pass_norm,
-            &[
-                ("M", Dim::from(path.rows)),
-                ("O", Dim::from(outputs)),
-                ("D", hidden.clone()),
-                ("PT", Dim::from(1)),
-                ("NM", hidden.clone()),
-            ],
-            readout_features_rows::WorkflowArgs {
-                hidden: (&path.residual.reshape(&[&Dim::from(path.rows), &one, hidden])).into(),
-                norm: path.output_norm.into(),
-                out_rows: path.head_rows.into(),
-                epsilon,
-            },
-        )?
-        .value;
+    // The mask rows' pass rows (reusing readout's output-normed features when
+    // already materialized).
+    let pass_rows = match path.features {
+        Some(features) => features.clone(),
+        None => graph
+            .enqueue(
+                entries.pass_norm,
+                &[
+                    ("M", Dim::from(path.rows)),
+                    ("O", Dim::from(outputs)),
+                    ("D", hidden.clone()),
+                    ("PT", Dim::from(1)),
+                    ("NM", hidden.clone()),
+                ],
+                readout_features_rows::WorkflowArgs {
+                    hidden: (&path.residual.reshape(&[&Dim::from(path.rows), &one, hidden])).into(),
+                    norm: path.output_norm.into(),
+                    out_rows: path.head_rows.into(),
+                    epsilon,
+                },
+            )?
+            .value,
+    };
     let pass = project(
         graph,
         weights,
@@ -5476,6 +5638,7 @@ impl PreparedDraftGraphs {
                     geometry.draft.clone(),
                     geometry.definition.decoder.active_vocabulary(),
                     hidden,
+                    plan.embedding().rht_mode(),
                     geometry.layers.clone(),
                     budget,
                 )),
@@ -7998,7 +8161,7 @@ mod composition_tests {
         let block_nbytes = |shape: &[u64], enc: Encoding| -> u64 {
             let elems: u64 = shape.iter().product();
             match enc {
-                Encoding::Elastic6 => (elems / 256) * 197,
+                Encoding::Elastic6 => (elems / 256) * u64::from(enc.block_bytes()),
                 Encoding::Elastic4 => (elems / 256) * 134,
                 Encoding::Q8_0 => (elems / 32) * 34,
                 Encoding::Iq4Nl => (elems / 32) * 18,

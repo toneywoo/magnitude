@@ -614,6 +614,9 @@ pub struct WeightScalePlan {
     pub stored_rows: u64,
     /// Row slice offset from `ImportTransform::Rows` (0 for unsliced weights).
     pub row_offset: u64,
+    /// Periodic row permutation from `ImportTransform::PermuteRows` (empty when
+    /// unpermuted), mapping logical row `g * P + i` to stored row `g * P + order[i]`.
+    pub row_permutation: Vec<u64>,
     /// Whether this weight is a 3D expert stack (`true`) or 2D matrix (`false`).
     pub stacked: bool,
     /// Whether a per-expert scalar scale on `ExpertDown` is folded into router
@@ -789,6 +792,18 @@ impl WeightPlan {
 pub struct EmbeddingBinding {
     pub table: Element,
     pub activation: Element,
+    /// Resident second-level scale form (`0` = none, `1` = per-tensor, `2` = per-row).
+    pub table_scale: u8,
+    /// Static inverse basis mode fused into `embedding_rows`
+    /// (`0` = none, `1` = inverse universal fixed `RHT256`, `2` = self-inverse `WHT256`).
+    pub rht_mode: u8,
+}
+
+impl EmbeddingBinding {
+    /// Static `RHT` mode fused into `embedding_rows` (`0`, `1`, or `2`).
+    pub const fn rht_mode(self) -> u64 {
+        self.rht_mode as u64
+    }
 }
 
 /// A rounding as the entries take it (`rounding.seismic`'s four scalars):
@@ -1976,10 +1991,10 @@ impl AttentionBinding {
         }
     }
 
-    /// Static `RHT` mode fused into residual `attention_output` (`0` = none).
+    /// Static `RHT` mode fused into `attention_output` (residual tail) or
+    /// `project_rows` (post-norm / gated post-norm tail) (`0` = none).
     pub fn fused_rht_out(&self) -> u64 {
         if self.rht_out()
-            && matches!(self.tail, SublayerTail::Residual)
             && self.output.operand_recipe() == seismic::OperandRecipe::Rounded
         {
             self.static_rht_mode().unwrap_or(0)
@@ -2328,7 +2343,49 @@ impl DenseBinding {
         self.input_basis.is_some() && self.down.is_trellis()
     }
 
-    /// Whether any projection in this dense FFN runs `block_fwht_256`.
+    /// Static basis rotation mode (`1` fixed `RHT256`, `2` pure `WHT256`) when
+    /// `input_basis` is a static mode that fuses directly into dense kernels.
+    pub fn static_rht_mode(&self) -> Option<u64> {
+        self.input_basis.and_then(|b| b.static_rht_mode())
+    }
+
+    /// Static `RHT` mode fused into gated `dense_expand` (`0` = none).
+    pub fn fused_rht_up(&self) -> u64 {
+        if self.rht_up()
+            && self
+                .gate
+                .is_some_and(|g| g.operand_recipe() == seismic::OperandRecipe::Rounded)
+            && self.up.operand_recipe() == seismic::OperandRecipe::Rounded
+        {
+            self.static_rht_mode().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Static `RHT` mode fused into post-norm `project_rows` for `down` (`0` = none).
+    pub fn fused_rht_down(&self) -> u64 {
+        if self.rht_down()
+            && !matches!(self.tail, SublayerTail::Residual)
+            && self.down.operand_recipe() == seismic::OperandRecipe::Rounded
+        {
+            self.static_rht_mode().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Whether `gate`/`up` require an external `block_fwht_256` launch.
+    pub fn needs_external_rht_up(&self) -> bool {
+        self.rht_up() && self.fused_rht_up() == 0
+    }
+
+    /// Whether `down` requires an external `block_fwht_256` launch.
+    pub fn needs_external_rht_down(&self) -> bool {
+        self.rht_down() && self.fused_rht_down() == 0
+    }
+
+    /// Whether any projection in this dense FFN uses online RHT (fused or external).
     pub fn uses_rht(&self) -> bool {
         self.rht_up() || self.rht_down()
     }
@@ -3134,6 +3191,21 @@ impl ModelLoadPlan {
         Ok(ClaimDemand { host: weights.host.checked_add(self.host_tier_bytes()?).ok_or("target import demand overflows")?, ..weights })
     }
 
+    /// The drafter head's weights as its import claims them, each allocation
+    /// in the storage it lies in (`device` for `Contract::DeviceOnly` weights
+    /// and streamed table slots/staging; `shared` for `Contract::Shared` /
+    /// `Contract::Words` streamed table directories, landing staging, and
+    /// notices).
+    pub fn head_weight_demand(&self) -> Result<ClaimDemand, String> {
+        Ok(self.weight_demands()?[1])
+    }
+
+    /// The vision component's weights as its import claims them, each
+    /// allocation in the storage it lies in.
+    pub fn vision_weight_demand(&self) -> Result<ClaimDemand, String> {
+        Ok(self.weight_demands()?[2])
+    }
+
     /// The non-banked target weights imported by `load_target_without_bank`
     /// while the transient `upload_window` is held: excludes the expert bank's
     /// `storage_demand()` (minus absent granules) and `host_tier_bytes()`, both
@@ -3709,17 +3781,16 @@ impl ModelLoadPlan {
         // Chained drafting (MTP / target-reading MTP) embeds each pass's
         // device-selected token on the next pass inside one device graph.
         // Holding the embedding table whole avoids a host timeline round trip
-        // (`landed_read`) between every pair of consecutive draft steps.
-        // Metal (`Layout::Rows32`) executes on Apple Silicon UMA where any
-        // pipelined `EntryTokens::Selected` decode step (plain, DFlash, or
-        // MTP) would otherwise emit a zero-overlap `landed_read`
-        // (`selection_notice` -> signal -> wait) command-buffer cut and host
-        // timeline round trip inside `Entry`. For non-chained Metal loads we
-        // also keep the streamed `DeviceTable` plan as a fallback so partial
-        // streamed-MoE banks (or tight resident fits) can reclaim the whole
-        // embedding's bytes for expert slots instead of stealing them.
+        // (`landed_read`) between every pair of consecutive draft steps when
+        // memory allows. Metal (`Layout::Rows32`) also holds untied embeddings
+        // whole on plain/block-drafted loads for the same reason. Whenever we
+        // hold untied embeddings whole opportunistically (including chained
+        // MTP on every layout), retain the streamed `DeviceTable` plan as a
+        // fallback so partial streamed-MoE banks or tight resident fits can
+        // reclaim the embedding table via `with_streamed_embedding` (native_head
+        // and domain/head already support `landed_read` on chained passes).
         // Discrete layouts (`Mma16`, `Rows16`) keep large untied embeddings
-        // streamed on non-chained loads so tight-VRAM discrete GPUs still fit.
+        // streamed by default on non-chained loads.
         let require_whole_embeddings =
             selection.head && method.draft_form() == Some(crate::DraftForm::Chained);
         let read_whole_embeddings = layout == Layout::Rows32 || require_whole_embeddings;
@@ -3735,8 +3806,7 @@ impl ModelLoadPlan {
             target_form,
             reads,
             read_whole_embeddings,
-            (layout == Layout::Rows32 && !require_whole_embeddings)
-                .then_some(&mut streamed_embedding),
+            read_whole_embeddings.then_some(&mut streamed_embedding),
         )?;
 
         // The executed definition carries at most one drafter.
@@ -4118,6 +4188,20 @@ impl ModelLoadPlan {
     /// fitting under a tight memory budget.
     pub(crate) fn has_streamed_embedding_fallback(&self) -> bool {
         self.streamed_embedding.is_some()
+    }
+
+    /// Upper bound on weight storage bytes that switching the target embedding
+    /// to its streamed (`DeviceTable`) fallback could reclaim (`0` when no
+    /// fallback exists).
+    pub(crate) fn streamed_embedding_reclaimable_bytes(&self) -> u64 {
+        let Some(streamed) = self.streamed_embedding.as_ref() else {
+            return 0;
+        };
+        self.target
+            .iter()
+            .find(|w| w.role == streamed.role)
+            .and_then(|whole| self.weight_storage_bytes(whole).ok())
+            .unwrap_or(u64::MAX)
     }
 
     /// Replace the target's opportunistically whole embedding weight with its
@@ -5625,6 +5709,11 @@ fn weight_scale(
         0
     };
     let row_offset = crate::import_transforms::row_scale_offset(descriptor);
+    let row_permutation = if row_tensor.is_some() {
+        crate::import_transforms::row_scale_permutation(descriptor)
+    } else {
+        Vec::new()
+    };
     let (stored_rows, rows) = if let Some(row_tensor) = row_tensor {
         let stored = inventory.get(row_tensor).ok_or_else(|| {
             format!(
@@ -5671,6 +5760,7 @@ fn weight_scale(
         row_tensor: row_tensor.map(str::to_owned),
         stored_rows,
         row_offset,
+        row_permutation,
         stacked,
         folded_per_expert,
         extent: matrices,
@@ -7983,8 +8073,8 @@ mod draft_path_floor_tests {
                 );
                 let plain_resident_bytes = plain_embedding.resident_bytes;
                 assert!(
-                    !mtp_load.has_streamed_embedding_fallback(),
-                    "chained MTP must never offer a streamed embedding fallback"
+                    mtp_load.has_streamed_embedding_fallback(),
+                    "chained MTP must retain a streamed embedding fallback for partial streamed banks and tight fits"
                 );
                 assert!(
                     plain_load.has_streamed_embedding_fallback(),
@@ -8017,6 +8107,43 @@ mod draft_path_floor_tests {
                     "discrete plain decode streamed embedding lands selected rows on {layout:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn chained_mtp_offers_streamed_embedding_fallback() {
+        let mut definition = crate::planning::fixtures::with_mtp_head(
+            crate::planning::fixtures::fixture_definition(),
+        );
+        let vocab = STREAMED_TABLE_ROWS * 2;
+        let hidden = definition.decoder.hidden;
+        definition.decoder.vocabulary = vocab;
+        definition.decoder.entry.embedding.shape = vec![vocab, hidden];
+        definition.decoder.exit.output.shape = vec![vocab, hidden];
+        let manifest = crate::planning::fixtures::fixture_manifest(&definition);
+        let mtp = crate::PlannedMethod::Mtp {
+            greedy_proposals: 7,
+            sampled_proposals: 7,
+            widths: crate::DraftWidths::Adaptive,
+        };
+        for layout in [Layout::Rows32, Layout::Mma16, Layout::Rows16] {
+            let mtp_load = ModelLoadPlan::derive(
+                &manifest,
+                &definition,
+                crate::ComponentSelection { head: true, vision: false },
+                layout,
+                mtp,
+                crate::planning::fixtures::LIMITS,
+            )
+            .unwrap();
+            assert!(
+                mtp_load.has_streamed_embedding_fallback(),
+                "chained MTP must retain streamed embedding fallback on {layout:?}"
+            );
+            let streamed = mtp_load
+                .with_streamed_embedding()
+                .expect("chained MTP must swap to streamed embedding on tight memory / streamed banks");
+            assert!(streamed.has_streamed_embedding());
         }
     }
 
@@ -8333,6 +8460,109 @@ mod draft_path_floor_tests {
             expected_delta,
             "tied streamed tables must be counted once and match WeightPlan::staging_bytes delta"
         );
+    }
+
+    /// Regression for #879: optional component weight demands (`head_weight_demand`
+    /// and `vision_weight_demand`) must preserve the exact `device` vs `shared`
+    /// split for streamed `DeviceTable` weights (such as Nemotron-3.5-Lightning's
+    /// DFlash own `token_embd.weight` `[131072, 2688]` BF16, whose host-shared
+    /// directory 524,288 B + landing staging 172,032 B + notice 256 B = 696,576 B)
+    /// rather than collapsing into a device-only byte total.
+    #[test]
+    fn head_and_vision_weight_demands_preserve_shared_device_table_split() {
+        let flights = TableFlights {
+            flights: super::super::FlightDepth::SERIAL,
+            lanes: 2,
+            fronts: false,
+        };
+        let make_streamed = |kind: ArtifactComponentKind, name: &str, role: WeightRole| WeightPlan {
+            component: ArtifactComponent {
+                kind,
+                identity: ArtifactIdentity([match kind {
+                    ArtifactComponentKind::Target => 0,
+                    ArtifactComponentKind::Draft => 1,
+                    ArtifactComponentKind::Projector => 2,
+                }; 32]),
+            },
+            role,
+            descriptor: WeightDescriptor::stored(name, [131_072, 2688]),
+            shape: vec![16_416, 2688],
+            source: Element::bf16(),
+            upload: Element::bf16(),
+            resident: Element::bf16(),
+            source_bytes: 16_384 * 2688 * 2,
+            resident_bytes: 16_416 * 2688 * 2,
+            scale: None,
+            bound: 0,
+            slice: crate::mesh::AxisSlice::Full,
+            holding: Holding::Streamed(StreamedRows {
+                table_rows: 131_072,
+                staging_rows: 512,
+                landing_rows: 32,
+                directory: DirectoryForm::Dense,
+                fill: TableFill::Imported(flights),
+            }),
+        };
+        let head_embd = make_streamed(
+            ArtifactComponentKind::Draft,
+            "token_embd.weight",
+            WeightRole {
+                scope: WeightScope::Draft,
+                kind: WeightKind::Embedding,
+            },
+        );
+        let vision_table = make_streamed(
+            ArtifactComponentKind::Projector,
+            "vision_embd.weight",
+            WeightRole {
+                scope: WeightScope::Vision,
+                kind: WeightKind::Embedding,
+            },
+        );
+        let load = ModelLoadPlan {
+            target: Vec::new(),
+            head: Some(HeadWeightsPlan {
+                weights: vec![head_embd],
+                own_history: false,
+                residual_conditioning: None,
+            }),
+            vision: Some(vec![vision_table]),
+            host_tables: Vec::new(),
+            readout_candidates: Vec::new(),
+            readout_choices: Vec::new(),
+            unplaced_output: Vec::new(),
+            streamed_embedding: None,
+            bank: None,
+            record_ports: Some(BackendName::Cuda),
+            recorded_routes: false,
+            decode_rows: magnitude_kernels::constants::VERIFY_ROWS,
+            head_steps: 1,
+            prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
+            parks_drafter_for_prefill: false,
+            target_readout_vocabulary: None,
+            draft_input_basis: None,
+            role_index: FxHashMap::default(),
+            bank_table_index: FxHashMap::default(),
+        };
+
+        // Nemotron-3.5-Lightning DFlash shared DeviceTable breakdown:
+        // directory (131_072 * 4 = 524_288) + landing (32 * 2688 * 2 = 172_032) + notice (32 * 2 * 4 = 256).
+        const EXPECTED_SHARED: u64 = 524_288 + 172_032 + 256;
+        assert_eq!(EXPECTED_SHARED, 696_576);
+
+        let [_, head_total, vision_total] = weight_bytes_by_component(&load).unwrap();
+        let head_demand = load.head_weight_demand().unwrap();
+        let vision_demand = load.vision_weight_demand().unwrap();
+
+        assert_eq!(head_demand.shared, EXPECTED_SHARED);
+        assert!(head_demand.device > 0);
+        assert_eq!(head_demand.device + head_demand.shared, head_total);
+        assert_eq!(head_demand.host, 0);
+        assert_eq!(head_demand.upload, 0);
+
+        assert_eq!(vision_demand.shared, EXPECTED_SHARED);
+        assert!(vision_demand.device > 0);
+        assert_eq!(vision_demand.device + vision_demand.shared, vision_total);
     }
 }
 

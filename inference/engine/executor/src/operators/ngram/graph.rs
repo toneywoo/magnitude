@@ -453,7 +453,7 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
 
     // Read and decode them: one table row of `width` per head, a batch
     // row's heads one after another.
-    let mut table = GatheredTable::of(graph, load, scope, WeightKind::NGramTable, weights)?;
+    let mut table = GatheredTable::of(graph, load, scope, WeightKind::NGramTable, weights, constants)?;
     let (decoded, table_ports) = stored_table_rows(
         graph,
         entries.stored,
@@ -520,6 +520,7 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
         } else {
             (&decoded).into()
         };
+        let no_rht = GraphConstant::empty_of(graph, Element::i32(), &[0, 0u64], constants)?;
         graph
             .enqueue(
                 G::pick(entry, rows),
@@ -530,12 +531,14 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
                     ("N", outputs),
                     ("WS", projection.operands.scale.extent.clone()),
                     ("WB", projection.operands.bound.extent.clone()),
+                    ("RHT", Dim::from(0u64)),
                 ],
                 project_rows::WorkflowArgs {
                     source,
                     weight: (&projection.weight).into(),
                     weight_bound: (&projection.operands.bound.tensor).into(),
                     weight_scale: (&projection.operands.scale.tensor).into(),
+                    rht: (&no_rht).into(),
                 },
             )
             .map(|result| result.value)

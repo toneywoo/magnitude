@@ -20,7 +20,8 @@ import {
   type StepId,
   type TurnId,
 } from "@magnitudedev/acn-protocol/schemas/identifier"
-import { MAX_TOOL_CALLS_PER_TURN } from "@magnitudedev/acn-protocol/schemas/transcript"
+import type { ToolDetails } from "@magnitudedev/acn-protocol/schemas/tool-display"
+import { DEFAULT_MAX_TOOL_CALLS_PER_TURN } from "@magnitudedev/acn-protocol/schemas/transcript"
 import { type SessionStoreError } from "@magnitudedev/storage"
 import { observedCapabilities, type AgentModelCapabilities } from "./capabilities"
 import { ActivityAmbient, AgentEngine, DeliveryNeeded, StepRequested, ToolCallReady } from "./engine"
@@ -38,15 +39,23 @@ import {
   summaryBudgetTokens,
   tokensOfChars,
 } from "./policy"
-import { COMPACTION_INSTRUCTION, environmentMessage, type HostContext, skillsDiffNote, SYSTEM_PROMPT } from "./prompt"
+import {
+  buildSystemPrompt,
+  COMPACTION_INSTRUCTION,
+  EMPTY_AGENT_PROMPT_SETTINGS,
+  environmentMessage,
+  type HostContext,
+  skillsDiffNote,
+} from "./prompt"
 import { Session } from "./projections/session"
 import { Step, unendedCalls, type StepCall } from "./projections/step"
-import { runningTurn, Turn } from "./projections/turn"
+import { runningTurn, toolCallLimitHit, Turn } from "./projections/turn"
 import {
   estimatedPromptTokens,
   fitForSummary,
   selectCompactionThrough,
   sliceForCompaction,
+  summaryWindowTokens,
   validateCompactionThrough,
   visibleEntries,
   Window,
@@ -54,6 +63,7 @@ import {
 } from "./projections/window"
 import { buildRequest } from "./request"
 import {
+  AgentSettings,
   AgentSkills,
   CurrentSession,
   type EphemeralSkillsState,
@@ -74,7 +84,11 @@ type Restore = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, 
 
 const now = Effect.map(Clock.currentTimeMillis, (millis) => DateTime.unsafeMake(millis))
 
-const liveHostContext = (workingDirectory: string) => {
+const resolvePromptSettings = Effect.flatMap(Effect.serviceOption(AgentSettings), (settings) =>
+  Option.isSome(settings) ? settings.value.prompt : Effect.succeed(EMPTY_AGENT_PROMPT_SETTINGS),
+)
+
+const liveHostContext = (workingDirectory: string, systemPrompt: string, includeTools: boolean) => {
   const shell = machineShell()
   const host: HostContext = {
     workingDirectory,
@@ -83,7 +97,7 @@ const liveHostContext = (workingDirectory: string) => {
     date: new Date().toISOString().slice(0, 10),
   }
   const toolsJson = renderToolDefinitions(shell)
-  const prefixTokens = tokensOfChars(SYSTEM_PROMPT.length + toolsJson.length + environmentMessage(host).length)
+  const prefixTokens = tokensOfChars(systemPrompt.length + (includeTools ? toolsJson.length : 0) + environmentMessage(host).length)
   return { shell, host, toolsJson, prefixTokens }
 }
 
@@ -303,6 +317,16 @@ const silent: CallHooks<never> = {
   interrupted: () => Effect.void,
 }
 
+/**
+ * A read's range as the lines its bounded result still holds. A line shown only in part is read again from its start,
+ * unless it is the only one: reading again from a line too long for a result would never get past it.
+ */
+const boundRange = (details: ToolDetails, wholeLines: number): ToolDetails =>
+  details._tag !== "file_read" ? details : {
+    ...details,
+    endLine: Option.zipWith(details.startLine, details.endLine, (start, end) => Math.min(end, start + Math.max(1, wholeLines) - 1)),
+  }
+
 /** Applies the centralized `boundToolOutput` capper across every tool outcome variant. */
 const boundOutcome = (
   outcome: ToolCallOutcome,
@@ -314,7 +338,11 @@ const boundOutcome = (
     case "completed":
       return Effect.map(
         boundToolOutput(outcome.content, { sessionDirectory, limitBytes, keep }),
-        (content): ToolCallOutcome => ({ ...outcome, content }),
+        ({ content, wholeLines }): ToolCallOutcome => ({
+          ...outcome,
+          content,
+          details: Option.map(outcome.details, (details) => boundRange(details, wholeLines)),
+        }),
       )
     case "failed":
       return Option.match(outcome.content, {
@@ -322,7 +350,7 @@ const boundOutcome = (
         onSome: (blocks) =>
           Effect.map(
             boundToolOutput(blocks, { sessionDirectory, limitBytes, keep }),
-            (content): ToolCallOutcome => ({ ...outcome, content: Option.some(content) }),
+            ({ content }): ToolCallOutcome => ({ ...outcome, content: Option.some(content) }),
           ),
       })
     case "interrupted":
@@ -331,7 +359,7 @@ const boundOutcome = (
         onSome: (blocks) =>
           Effect.map(
             boundToolOutput(blocks, { sessionDirectory, limitBytes, keep }),
-            (content): ToolCallOutcome => ({ ...outcome, content: Option.some(content) }),
+            ({ content }): ToolCallOutcome => ({ ...outcome, content: Option.some(content) }),
           ),
       })
   }
@@ -459,6 +487,7 @@ const runCompaction = (args: {
   readonly config: StepConfig
   readonly host: HostContext
   readonly toolsJson: string
+  readonly systemPrompt: string
   readonly prefixTokens: number
   readonly forced: boolean
   readonly turnId: TurnId
@@ -497,14 +526,15 @@ const runCompaction = (args: {
     })
 
     // Slice strictly at `through` BEFORE building the summary request so retained tail entries are never summarized.
-    const summarize = (budget: number) => Effect.gen(function* () {
+    const summarize = (windowForSummary: WindowState) => Effect.gen(function* () {
       const request = yield* buildRequest({
         host: args.host,
         toolsJson: args.toolsJson,
+        systemPrompt: args.systemPrompt,
         model: args.config.model,
         capabilities: args.config.capabilities,
         params: { ...args.config.params, reasoningEffort: Option.none() },
-        window: fitForSummary(summaryWindow.value, budget),
+        window: windowForSummary,
         skills,
         sessionDirectory: args.current.directory,
         extra: [{ role: "user", content: COMPACTION_INSTRUCTION }],
@@ -517,10 +547,18 @@ const runCompaction = (args: {
       return yield* callModel(request, { id: `compaction:${compactionId}`, model: args.config.model }, progress)
     })
 
-    let outcome = yield* args.restore(summarize(summaryBudget)).pipe(Effect.exit)
+    const initialWindow = fitForSummary(summaryWindow.value, summaryBudget)
+    let outcome = yield* args.restore(summarize(initialWindow)).pipe(Effect.exit)
     if (outcome._tag === "Success" && (outcome.value._tag === "failed" || outcome.value.result.text.trim().length === 0)) {
       const tooLong = outcome.value._tag === "failed" && exceedsContext(outcome.value.failure)
-      outcome = yield* args.restore(summarize(tooLong ? summaryBudget / 2 : summaryBudget)).pipe(Effect.exit)
+      if (tooLong) {
+        const reducedWindow = fitForSummary(summaryWindow.value, summaryBudget / 2)
+        if (summaryWindowTokens(reducedWindow) < summaryWindowTokens(initialWindow)) {
+          outcome = yield* args.restore(summarize(reducedWindow)).pipe(Effect.exit)
+        }
+      } else {
+        outcome = yield* args.restore(summarize(initialWindow)).pipe(Effect.exit)
+      }
     }
 
     yield* args.update(ActivityAmbient, Option.some({ _tag: "compacting", active: false, phase: Option.none() }))
@@ -651,18 +689,29 @@ export const TurnWorker = AgentEngine.Worker.define({
   handlers: (on) => [
     // Messages sent while a turn ended by itself are answered in a new turn (atomic under acceptance lock).
     on.signal(DeliveryNeeded, ({ transact }) =>
-      transact(({ read }) =>
-        Effect.gen(function* () {
-          const state = yield* read.get(Turn)
-          if (Option.isSome(runningTurn(state)) || state.pending.length === 0) {
-            return { events: [], result: undefined }
-          }
-          return {
-            events: [{ _tag: "turn_started", time: yield* now, turnId: yield* generateTurnId }],
-            result: undefined,
-          }
-        }),
-      ),
+      Effect.gen(function* () {
+        const settings = yield* Effect.serviceOption(AgentSettings)
+        const maxToolCalls = Option.isSome(settings)
+          ? yield* settings.value.maxToolCallsPerTurn
+          : DEFAULT_MAX_TOOL_CALLS_PER_TURN
+        yield* transact(({ read }) =>
+          Effect.gen(function* () {
+            const state = yield* read.get(Turn)
+            if (Option.isSome(runningTurn(state)) || state.pending.length === 0) {
+              return { events: [], result: undefined }
+            }
+            return {
+              events: [{
+                _tag: "turn_started",
+                time: yield* now,
+                turnId: yield* generateTurnId,
+                maxToolCalls: Option.some(maxToolCalls),
+              }],
+              result: undefined,
+            }
+          }),
+        )
+      }),
     ),
 
     // Runs optional retry backoff, optional pre-step compaction, and the step's model call.
@@ -712,7 +761,9 @@ export const TurnWorker = AgentEngine.Worker.define({
           if (Option.isNone(stillTurn) || stillTurn.value.turnId !== turnId || Option.isSome(stillTurn.value.step)) return
 
           const workingDirectory = Option.getOrElse((yield* SubscriptionRef.get(current.preferences)).cwd, () => homedir())
-          const { host, toolsJson, prefixTokens } = liveHostContext(workingDirectory)
+          const promptSettings = yield* resolvePromptSettings
+          const systemPrompt = buildSystemPrompt({ tools: config.capabilities.tools, ...promptSettings })
+          const { host, toolsJson, prefixTokens } = liveHostContext(workingDirectory, systemPrompt, config.capabilities.tools)
 
           // 3. Check soft or forced compaction before starting the step.
           const windowBefore = yield* read.get(Window)
@@ -726,6 +777,7 @@ export const TurnWorker = AgentEngine.Worker.define({
               config,
               host,
               toolsJson,
+              systemPrompt,
               prefixTokens,
               forced: windowBefore.forcedCompaction,
               turnId,
@@ -759,11 +811,11 @@ export const TurnWorker = AgentEngine.Worker.define({
           )
           if (started === "stop") return
           if (started === "retry") continue
-          return { config, stepId, host, toolsJson, prefixTokens }
+          return { config, stepId, host, toolsJson, systemPrompt, prefixTokens }
         }
       })
       if (!prepared) return
-      const { config, stepId, host, toolsJson, prefixTokens } = prepared
+      const { config, stepId, host, toolsJson, systemPrompt } = prepared
 
       const recordCalls = (calls: ReadonlyArray<AssembledCall>) =>
         Effect.forEach(
@@ -806,6 +858,7 @@ export const TurnWorker = AgentEngine.Worker.define({
         const built = yield* buildRequest({
           host,
           toolsJson,
+          systemPrompt,
           model: config.model,
           capabilities: config.capabilities,
           params: config.params,
@@ -873,7 +926,7 @@ export const TurnWorker = AgentEngine.Worker.define({
               const time = yield* now
               const turnState = yield* txRead.get(Turn)
               const running = runningTurn(turnState)
-              const atCap = Option.exists(running, (t) => t.toolCalls >= MAX_TOOL_CALLS_PER_TURN)
+              const limitHit = Option.flatMap(running, toolCallLimitHit)
               const hasPending = turnState.pending.length > 0
               const events: AgentEvent[] = [
                 stepEndedEvent(
@@ -884,10 +937,20 @@ export const TurnWorker = AgentEngine.Worker.define({
                 ),
               ]
               if (Option.isSome(running) && running.value.turnId === turnId) {
-                if (atCap) {
-                  events.push({ _tag: "turn_ended", time, turnId, outcome: { _tag: "completed", limit: Option.some("tool_calls") } })
+                if (Option.isSome(limitHit)) {
+                  events.push({
+                    _tag: "turn_ended",
+                    time,
+                    turnId,
+                    outcome: { _tag: "completed", limit: Option.some("tool_calls"), toolCallLimit: limitHit },
+                  })
                 } else if (!hasPending) {
-                  events.push({ _tag: "turn_ended", time, turnId, outcome: { _tag: "completed", limit: Option.none() } })
+                  events.push({
+                    _tag: "turn_ended",
+                    time,
+                    turnId,
+                    outcome: { _tag: "completed", limit: Option.none(), toolCallLimit: Option.none() },
+                  })
                 }
               }
               return { events, result: undefined }
@@ -951,7 +1014,9 @@ export const TurnWorker = AgentEngine.Worker.define({
       if (turnId === undefined) return
 
       const workingDirectory = Option.getOrElse((yield* SubscriptionRef.get(current.preferences)).cwd, () => homedir())
-      const { prefixTokens } = liveHostContext(workingDirectory)
+      const promptSettings = yield* resolvePromptSettings
+      const systemPrompt = buildSystemPrompt({ tools: true, ...promptSettings })
+      const { prefixTokens } = liveHostContext(workingDirectory, systemPrompt, true)
       const skills = yield* Effect.flatMap(AgentSkills, (s) => s.offered)
       const limit = Option.getOrUndefined(yield* Ref.get(current.stepLimit))
 
@@ -978,10 +1043,15 @@ export const TurnWorker = AgentEngine.Worker.define({
             ]
             if (remaining.length === 0 && Option.isSome(stepState.step) && stepState.step.value.stepId === stepId) {
               const running = runningTurn(turnState)
-              const atCap = Option.exists(running, (t) => t.toolCalls >= MAX_TOOL_CALLS_PER_TURN)
+              const limitHit = Option.flatMap(running, toolCallLimitHit)
               events.push(stepEndedEvent(time, stepId, { _tag: "completed", finishReason: "tool_calls" }, stepReport))
-              if (atCap && Option.isSome(running) && running.value.turnId === turnId) {
-                events.push({ _tag: "turn_ended", time, turnId, outcome: { _tag: "completed", limit: Option.some("tool_calls") } })
+              if (Option.isSome(limitHit) && Option.isSome(running) && running.value.turnId === turnId) {
+                events.push({
+                  _tag: "turn_ended",
+                  time,
+                  turnId,
+                  outcome: { _tag: "completed", limit: Option.some("tool_calls"), toolCallLimit: limitHit },
+                })
               }
               return { events, result: true }
             }

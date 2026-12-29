@@ -3,9 +3,15 @@ import { atMostOnce, replaySafe } from "../transport/recovery"
 import { Schema } from "effect"
 import { AgentMode } from "../schemas/agent-event"
 import {
+  ChatFontSizeChange,
+  ChatFontSizeSettings,
+  ChatInstructionsChange,
+  ChatInstructionsSettings,
   DirectoryListing,
   GpuDevicesChange,
   GpuDevicesSettings,
+  MaxToolCallsPerTurnChange,
+  MaxToolCallsPerTurnSettings,
   MemoryLimitsChange,
   MemoryLimitsSettings,
   ModelIdleTimeoutChange,
@@ -73,6 +79,45 @@ const GetDefaultChatMode = Rpc.make("GetDefaultChatMode", {
 const SetDefaultChatMode = Rpc.make("SetDefaultChatMode", {
   payload: Schema.Struct({ mode: AgentMode }),
   success: Schema.Struct({}),
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
+
+const GetMaxToolCallsPerTurn = Rpc.make("GetMaxToolCallsPerTurn", {
+  payload: Schema.Struct({}),
+  success: MaxToolCallsPerTurnSettings,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+/** Updates how many tool calls an agent turn runs before pausing for the user (`null` = unlimited). */
+const SetMaxToolCallsPerTurn = Rpc.make("SetMaxToolCallsPerTurn", {
+  payload: MaxToolCallsPerTurnChange,
+  success: MaxToolCallsPerTurnSettings,
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
+
+const GetChatInstructions = Rpc.make("GetChatInstructions", {
+  payload: Schema.Struct({}),
+  success: ChatInstructionsSettings,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+/** Updates additive custom instructions appended to Magnitude's system prompt in Chat (`None` clears). */
+const SetChatInstructions = Rpc.make("SetChatInstructions", {
+  payload: ChatInstructionsChange,
+  success: ChatInstructionsSettings,
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
+
+const GetChatFontSize = Rpc.make("GetChatFontSize", {
+  payload: Schema.Struct({}),
+  success: ChatFontSizeSettings,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+/** Updates the chat reading text size preset persisted in `config.json`. */
+const SetChatFontSize = Rpc.make("SetChatFontSize", {
+  payload: ChatFontSizeChange,
+  success: ChatFontSizeSettings,
   error: ServerSettingsFailed,
 }).pipe(atMostOnce)
 
@@ -144,6 +189,12 @@ export const Configuration = {
   getServerMachine: GetServerMachine,
   getDefaultChatMode: GetDefaultChatMode,
   setDefaultChatMode: SetDefaultChatMode,
+  getMaxToolCallsPerTurn: GetMaxToolCallsPerTurn,
+  setMaxToolCallsPerTurn: SetMaxToolCallsPerTurn,
+  getChatInstructions: GetChatInstructions,
+  setChatInstructions: SetChatInstructions,
+  getChatFontSize: GetChatFontSize,
+  setChatFontSize: SetChatFontSize,
   getOnboarding: GetOnboarding,
   completeOnboarding: CompleteOnboarding,
 }

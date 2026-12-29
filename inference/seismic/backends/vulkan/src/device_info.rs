@@ -7,6 +7,7 @@
 
 use crate::device::DeviceHandle;
 use crate::instance::{Instance, LoaderError};
+use crate::seal::InlineCalls;
 use ash::vk;
 use seismic_topology::PciLocation;
 use std::ffi::CStr;
@@ -67,25 +68,18 @@ pub struct FormationTarget {
     /// (including `AMD_OPEN_SOURCE` and NVIDIA, where `MergeReturn` regressed
     /// `attention_decode_k8v4` by +17.67%).
     pub merge_maximal_reconvergence_returns: bool,
-    /// Inline helper function calls in shipped SPIR-V (`InlineExhaustive` +
-    /// `EliminateDeadFunctions` + `DeadBranchElim` + `AggressiveDCE`, preceded
-    /// by `DeadBranchElim` + `MergeReturn` whenever
-    /// `merge_maximal_reconvergence_returns` or a called helper has an early
-    /// return so `InlineExhaustive` can inline it without hitting its
-    /// `PrettyPrint` warning path): set globally on `vk::DriverId::MESA_RADV`
-    /// (where Mesa 23.x's `nir_inline_functions` / `nir_opt_copy_prop_vars`
-    /// exhibits exponential compile time and multi-gigabyte memory blowup on
-    /// deeply nested SPIR-V call graphs) and `vk::DriverId::QUALCOMM_PROPRIETARY`
-    /// (where Adreno QGLC hits an internal assertion error in
-    /// `vkCreateComputePipelines` on un-inlined array-passing call chains,
-    /// Issue #688).
-    /// Must stay false globally on `vk::DriverId::AMD_PROPRIETARY` (Windows
-    /// consumer Adrenalin `amdvlk64.dll` LLPC segfaults in
-    /// `vkCreateComputePipelines` on general kernels run through
-    /// `InlineExhaustive`, Issues #469/#473); individual shaders that require
-    /// call inlining across barriers and LDS opt in via
-    /// `#pragma seismic_inline_calls` (`formation::INLINE_CALLS_PRAGMA`).
-    pub inline_calls: bool,
+    /// How helper function calls are lowered in shipped SPIR-V ([`InlineCalls`]):
+    /// - [`InlineCalls::InlineAndOptimize`] on `vk::DriverId::MESA_RADV` and
+    ///   `vk::DriverId::INTEL_OPEN_SOURCE_MESA` (Mesa ANV, Issues #356/#724),
+    ///   running `#724`'s post-inline SSA/CFG bloat reduction pipeline.
+    /// - [`InlineCalls::InlineOnly`] on `vk::DriverId::QUALCOMM_PROPRIETARY`
+    ///   (Adreno QGLC, Issue #688), inlining calls while preserving glslang's
+    ///   canonical non-SSA CFG (zero `OpPhi`, unmerged 4-block `OpLoopMerge`
+    ///   loops) so QGLC does not reject shaders with `VK_ERROR_UNKNOWN`.
+    /// - [`InlineCalls::None`] elsewhere (including `AMD_PROPRIETARY` LLPC,
+    ///   Issues #469/#473, where shaders opt in individually via
+    ///   `#pragma seismic_inline_calls`).
+    pub inline_calls: InlineCalls,
 }
 
 impl FormationTarget {
@@ -109,7 +103,7 @@ impl FormationTarget {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: false,
         merge_maximal_reconvergence_returns: false,
-        inline_calls: false,
+        inline_calls: InlineCalls::None,
     };
 
     /// The target a device with `properties` forms in. The cooperative-
@@ -119,7 +113,7 @@ impl FormationTarget {
         properties: &Properties,
         matrix_path: bool,
         merge_maximal_reconvergence_returns: bool,
-        inline_calls: bool,
+        inline_calls: InlineCalls,
     ) -> Self {
         let subgroup_lanes = u32::try_from(properties.subgroup_width.get()).expect("a subgroup's lanes fit u32");
         let float16 = properties.float16.holds();
@@ -173,12 +167,13 @@ impl FormationTarget {
             merge_maximal_reconvergence_returns,
             inline_calls,
         } = *self;
+        let inline_calls_id = inline_calls.identity();
         format!(
             "subgroup_lanes={subgroup_lanes};float16={float16};matrix={matrix};matrix_hardware={matrix_hardware};wide_accumulators={wide_accumulators};\
              mixed_dot={mixed_dot};f32_atomic_add={f32_atomic_add};shared_int64_atomics={shared_int64_atomics};\
              rounding_rte_32={rounding_rte_32};denorm_preserve_32={denorm_preserve_32};\
              subgroup_uniform_control_flow={subgroup_uniform_control_flow};maximal_reconvergence={maximal_reconvergence};\
-             merge_maximal_reconvergence_returns={merge_maximal_reconvergence_returns};inline_calls={inline_calls}"
+             merge_maximal_reconvergence_returns={merge_maximal_reconvergence_returns};inline_calls={inline_calls_id}"
         )
     }
 
@@ -272,12 +267,17 @@ impl FormationTarget {
                 merge_maximal_reconvergence_returns: !merge_maximal_reconvergence_returns,
                 ..*self
             },
-            Self {
-                inline_calls: !inline_calls,
-                ..*self
-            },
         ]
         .into_iter()
+        .chain(
+            [InlineCalls::None, InlineCalls::InlineOnly, InlineCalls::InlineAndOptimize]
+                .into_iter()
+                .filter(move |&mode| mode != inline_calls)
+                .map(move |mode| Self {
+                    inline_calls: mode,
+                    ..*self
+                }),
+        )
         .filter(Self::consistent)
         .collect()
     }
@@ -696,6 +696,12 @@ impl DeviceInfo {
         self.queried.shader_fma
     }
 
+    /// Whether the device reports `shaderDenormPreserveFloat32`, before the
+    /// `denorm_preserve_32` runtime correctness probe has run.
+    pub(crate) fn queried_denorm_preserve_float32(&self) -> bool {
+        self.queried.shader_denorm_preserve_float32
+    }
+
     /// Whether the device reports `VK_KHR_shader_maximal_reconvergence`,
     /// before the `maximal_reconvergence` runtime correctness probe has run.
     pub(crate) fn queried_maximal_reconvergence(&self) -> bool {
@@ -712,8 +718,15 @@ impl DeviceInfo {
     /// The target this device, of `properties`, forms in.
     pub fn formation(&self, properties: &Properties) -> FormationTarget {
         let merge_returns = self.prefers_merged_maximal_reconvergence_returns();
-        let inline_calls = self.driver_id == vk::DriverId::MESA_RADV.as_raw()
-            || self.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY.as_raw();
+        let inline_calls = if self.driver_id == vk::DriverId::MESA_RADV.as_raw()
+            || self.driver_id == vk::DriverId::INTEL_OPEN_SOURCE_MESA.as_raw()
+        {
+            InlineCalls::InlineAndOptimize
+        } else if self.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY.as_raw() {
+            InlineCalls::InlineOnly
+        } else {
+            InlineCalls::None
+        };
         let target = FormationTarget::of(properties, self.matrix_path, merge_returns, inline_calls);
         assert!(
             target.consistent(),
@@ -1642,7 +1655,7 @@ mod tests {
         let mut probed = Probed::default();
         probed.record("cooperative_matrix_f16", seismic_lang::device::ProbeResult::Answer(1)).unwrap();
         let properties = seismic_lang::device::vulkan::describe(&queried, &probed).unwrap();
-        let target = FormationTarget::of(&properties, has_matrix_path, false, true);
+        let target = FormationTarget::of(&properties, has_matrix_path, false, InlineCalls::InlineAndOptimize);
         assert!(!properties.matrix.holds());
         assert!(!target.matrix);
         assert_eq!(properties.matrix.holds(), target.matrix);
@@ -1729,43 +1742,58 @@ mod tests {
 
         let amd_prop = device_for(vk::DriverId::AMD_PROPRIETARY).formation(&properties);
         assert!(amd_prop.merge_maximal_reconvergence_returns);
-        assert!(
-            !amd_prop.inline_calls,
+        assert_eq!(
+            amd_prop.inline_calls,
+            InlineCalls::None,
             "AMD_PROPRIETARY must not enable global inline_calls (Issues #469/#473)"
         );
         assert!(amd_prop.identity().contains("inline_calls=false"));
 
         let radv = device_for(vk::DriverId::MESA_RADV).formation(&properties);
         assert!(!radv.merge_maximal_reconvergence_returns);
-        assert!(radv.inline_calls, "MESA_RADV must keep global inline_calls enabled");
+        assert_eq!(
+            radv.inline_calls,
+            InlineCalls::InlineAndOptimize,
+            "MESA_RADV must enable InlineAndOptimize (Issues #356/#724)"
+        );
         assert!(radv.identity().contains("inline_calls=true"));
+
+        let anv = device_for(vk::DriverId::INTEL_OPEN_SOURCE_MESA).formation(&properties);
+        assert!(!anv.merge_maximal_reconvergence_returns);
+        assert_eq!(
+            anv.inline_calls,
+            InlineCalls::InlineAndOptimize,
+            "INTEL_OPEN_SOURCE_MESA (Mesa ANV) must enable InlineAndOptimize (Issues #356/#724)"
+        );
+        assert!(anv.identity().contains("inline_calls=true"));
 
         let nvidia = device_for(vk::DriverId::NVIDIA_PROPRIETARY).formation(&properties);
         assert!(!nvidia.merge_maximal_reconvergence_returns);
-        assert!(!nvidia.inline_calls);
+        assert_eq!(nvidia.inline_calls, InlineCalls::None);
 
         let qualcomm = device_for(vk::DriverId::QUALCOMM_PROPRIETARY).formation(&properties);
         assert!(
             qualcomm.merge_maximal_reconvergence_returns,
             "QUALCOMM_PROPRIETARY must enable merge_maximal_reconvergence_returns (Issue #688)"
         );
-        assert!(
+        assert_eq!(
             qualcomm.inline_calls,
-            "QUALCOMM_PROPRIETARY must enable global inline_calls (Issue #688)"
+            InlineCalls::InlineOnly,
+            "QUALCOMM_PROPRIETARY must use InlineOnly without #724 SSA/CFG rewrites (Issue #688)"
         );
         assert!(qualcomm.identity().contains("merge_maximal_reconvergence_returns=true"));
-        assert!(qualcomm.identity().contains("inline_calls=true"));
+        assert!(qualcomm.identity().contains("inline_calls=plain"));
 
         // Without maximal_reconvergence (either unqueried or failed probe),
-        // QUALCOMM_PROPRIETARY still keeps inline_calls=true and stays
-        // consistent with merge_maximal_reconvergence_returns=false.
+        // QUALCOMM_PROPRIETARY still keeps InlineOnly and stays consistent with
+        // merge_maximal_reconvergence_returns=false.
         let mut no_max_reconv_queried = queried.clone();
         no_max_reconv_queried.shader_maximal_reconvergence = false;
         let no_max_reconv_props =
             seismic_lang::device::vulkan::describe(&no_max_reconv_queried, &probed).unwrap();
         let qualcomm_no_mr = device_for(vk::DriverId::QUALCOMM_PROPRIETARY).formation(&no_max_reconv_props);
         assert!(!qualcomm_no_mr.merge_maximal_reconvergence_returns);
-        assert!(qualcomm_no_mr.inline_calls);
+        assert_eq!(qualcomm_no_mr.inline_calls, InlineCalls::InlineOnly);
         assert!(qualcomm_no_mr.consistent());
 
         let mut failed_mr_probed = Probed::default();
@@ -1807,28 +1835,39 @@ mod tests {
             shader_maximal_reconvergence: true,
         };
 
-        // Unrun probes take safe values: both fma_32 and maximal_reconvergence are false.
+        // Unrun probes take safe values: denorm_preserve_32, fma_32, and
+        // maximal_reconvergence are false.
         let unprobed = seismic_lang::device::vulkan::describe(&queried, &Probed::default()).unwrap();
+        assert!(!unprobed.denorm_preserve_32.holds());
         assert!(!unprobed.fma_32.holds());
         assert!(!unprobed.maximal_reconvergence.holds());
+        assert!(!FormationTarget::of(&unprobed, false, false, InlineCalls::InlineAndOptimize).denorm_preserve_32);
 
         // Failed probes degrade gracefully without disabling the device.
         let mut failed = Probed::default();
+        failed.record("denorm_preserve_32", ProbeResult::Answer(0)).unwrap();
         failed.record("shader_fma_32", ProbeResult::Answer(0)).unwrap();
         failed.record("maximal_reconvergence", ProbeResult::Answer(0)).unwrap();
         let failed_props = seismic_lang::device::vulkan::describe(&queried, &failed).unwrap();
+        assert!(!failed_props.denorm_preserve_32.holds());
         assert!(!failed_props.fma_32.holds());
         assert!(!failed_props.maximal_reconvergence.holds());
-        assert!(!FormationTarget::of(&failed_props, false, false, true).maximal_reconvergence);
+        let failed_target = FormationTarget::of(&failed_props, false, false, InlineCalls::InlineAndOptimize);
+        assert!(!failed_target.denorm_preserve_32);
+        assert!(!failed_target.maximal_reconvergence);
 
-        // Passing probes enable both optional extensions when queried.
+        // Passing probes enable all optional execution modes/extensions when queried.
         let mut passed = Probed::default();
+        passed.record("denorm_preserve_32", ProbeResult::Answer(1)).unwrap();
         passed.record("shader_fma_32", ProbeResult::Answer(1)).unwrap();
         passed.record("maximal_reconvergence", ProbeResult::Answer(1)).unwrap();
         let passed_props = seismic_lang::device::vulkan::describe(&queried, &passed).unwrap();
+        assert!(passed_props.denorm_preserve_32.holds());
         assert!(passed_props.fma_32.holds());
         assert!(passed_props.maximal_reconvergence.holds());
-        assert!(FormationTarget::of(&passed_props, false, false, true).maximal_reconvergence);
+        let passed_target = FormationTarget::of(&passed_props, false, false, InlineCalls::InlineAndOptimize);
+        assert!(passed_target.denorm_preserve_32);
+        assert!(passed_target.maximal_reconvergence);
     }
 
     #[test]
@@ -1862,7 +1901,7 @@ mod tests {
         // Unrun probe takes safe value: float16 = false.
         let unprobed = seismic_lang::device::vulkan::describe(&queried, &Probed::default()).unwrap();
         assert!(!unprobed.float16.holds());
-        assert!(!FormationTarget::of(&unprobed, true, false, true).float16);
+        assert!(!FormationTarget::of(&unprobed, true, false, InlineCalls::InlineAndOptimize).float16);
 
         // Failed float16_arithmetic probe disables float16 AND keeps matrix == false
         // even if cooperative_matrix_f16 answered 1 (preserving the device.matrix == SEISMIC_HAS_MATRIX invariant).
@@ -1872,7 +1911,7 @@ mod tests {
         let failed_props = seismic_lang::device::vulkan::describe(&queried, &failed).unwrap();
         assert!(!failed_props.float16.holds());
         assert!(!failed_props.matrix.holds());
-        let failed_target = FormationTarget::of(&failed_props, true, false, true);
+        let failed_target = FormationTarget::of(&failed_props, true, false, InlineCalls::InlineAndOptimize);
         assert!(!failed_target.float16);
         assert!(!failed_target.matrix);
         assert_eq!(failed_target.matrix, failed_props.matrix.holds());
@@ -1882,7 +1921,7 @@ mod tests {
         passed.record("float16_arithmetic", ProbeResult::Answer(1)).unwrap();
         let passed_props = seismic_lang::device::vulkan::describe(&queried, &passed).unwrap();
         assert!(passed_props.float16.holds());
-        let passed_target = FormationTarget::of(&passed_props, true, false, true);
+        let passed_target = FormationTarget::of(&passed_props, true, false, InlineCalls::InlineAndOptimize);
         assert!(passed_target.float16);
         assert_eq!(passed_target.subgroup_lanes, 64);
     }

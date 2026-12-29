@@ -13,11 +13,11 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use magnitude_chat::output::{Completion, Output, OutputEvent, Termination, TokenUsage};
 use magnitude_chat::request::{
-    AssistantTurn, Conversation, Entry, GenerationControls, OutputFormat, PromptCache, ToolCall,
-    ToolDefinition, ToolExchange, ToolResultPart, Tools, UserPart,
+    AssistantTurn, Conversation, Entry, OutputFormat, PromptCache, ToolCall, ToolDefinition,
+    ToolExchange, ToolResultPart, Tools, UserPart,
 };
 use magnitude_chat::schema::JsonSchema;
-use magnitude_chat::{ChatInput, EndOfGeneration, GenerationRequest, ReasoningIntent, ToolChoice};
+use magnitude_chat::{ChatInput, EndOfGeneration, ReasoningIntent, ToolChoice};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
@@ -28,9 +28,12 @@ use utoipa::{PartialSchema, ToSchema};
 
 use crate::chat::{ReasoningEffortRequest, admitted, collect, ended_without_outcome};
 use crate::error::{ApiError, ServingError, insert_retry_after};
-use crate::sampling::{SamplingRequest, sampling};
+use crate::sampling::{PreparedGenerationRequest, SamplingRequest, validate_sampling};
 use crate::source::{GenerationEvent, GenerationStream};
-use crate::{Serving, media, or_shutdown, shutdown_triggered, until_shutdown, wire};
+use crate::{
+    STREAM_KEEPALIVE_INTERVAL, Serving, media, or_shutdown, shutdown_triggered, until_shutdown,
+    wire,
+};
 
 const LOCAL_THINKING_SIGNATURE: &str = "magnitude-local-v1";
 
@@ -366,7 +369,7 @@ impl ToSchema for Tool {
 
 pub struct AdaptedRequest {
     pub model: Option<String>,
-    pub request: GenerationRequest,
+    pub request: PreparedGenerationRequest,
     pub stream: bool,
 }
 
@@ -406,7 +409,7 @@ pub fn adapt(request: MessagesRequest) -> Result<AdaptedRequest, ApiError> {
     for stop in &request.stop_sequences {
         crate::chat::require_non_empty(stop, "stop sequence")?;
     }
-    let sampling = sampling(SamplingRequest {
+    let sampling = validate_sampling(SamplingRequest {
         temperature: request.temperature,
         top_p: request.top_p,
         top_k: request.top_k,
@@ -415,17 +418,15 @@ pub fn adapt(request: MessagesRequest) -> Result<AdaptedRequest, ApiError> {
     })?;
     Ok(AdaptedRequest {
         model: adapted.model,
-        request: GenerationRequest {
+        request: PreparedGenerationRequest {
             input: adapted.input,
-            controls: GenerationControls {
-                max_output_tokens: Some(max_tokens),
-                sampling,
-                stops: request.stop_sequences,
-                end_of_generation: EndOfGeneration::Stop,
-                reasoning_budget: adapted.reasoning_budget,
-                suppressed_tokens: BTreeSet::new(),
-                prompt_cache: PromptCache::Allowed { partition },
-            },
+            max_output_tokens: Some(max_tokens),
+            sampling,
+            stops: request.stop_sequences,
+            end_of_generation: EndOfGeneration::Stop,
+            reasoning_budget: adapted.reasoning_budget,
+            suppressed_tokens: BTreeSet::new(),
+            prompt_cache: PromptCache::Allowed { partition },
         },
         stream: request.stream,
     })
@@ -954,6 +955,7 @@ enum StreamEvent {
         usage: UsageResponse,
     },
     MessageStop,
+    Ping,
     Error {
         error: StreamError,
         request_id: String,
@@ -1026,18 +1028,29 @@ struct StreamProjector {
     started: usize,
     /// Started blocks not yet stopped, with their indices, in index order.
     open: Vec<(usize, OpenBlock)>,
+    last_sent: tokio::time::Instant,
 }
 
 impl StreamProjector {
-    async fn send(&self, event: &'static str, value: &StreamEvent) -> Result<(), Disconnected> {
+    async fn send(&mut self, event: &'static str, value: &StreamEvent) -> Result<(), Disconnected> {
         let data = serde_json::to_string(value).expect("stream events serialize");
         self.sender
             .send(Ok(Event::default().event(event).data(data)))
             .await
-            .map_err(|_| Disconnected)
+            .map_err(|_| Disconnected)?;
+        self.last_sent = tokio::time::Instant::now();
+        Ok(())
     }
 
-    async fn start(&self, input_tokens: u64) -> Result<(), Disconnected> {
+    async fn silent(&self) {
+        tokio::time::sleep_until(self.last_sent + STREAM_KEEPALIVE_INTERVAL).await;
+    }
+
+    async fn ping(&mut self) -> Result<(), Disconnected> {
+        self.send("ping", &StreamEvent::Ping).await
+    }
+
+    async fn start(&mut self, input_tokens: u64) -> Result<(), Disconnected> {
         self.send(
             "message_start",
             &StreamEvent::MessageStart {
@@ -1119,7 +1132,7 @@ impl StreamProjector {
         .await
     }
 
-    async fn delta(&self, index: usize, delta: StreamDelta) -> Result<(), Disconnected> {
+    async fn delta(&mut self, index: usize, delta: StreamDelta) -> Result<(), Disconnected> {
         self.send(
             "content_block_delta",
             &StreamEvent::ContentBlockDelta { index, delta },
@@ -1225,7 +1238,7 @@ impl StreamProjector {
         self.send("message_stop", &StreamEvent::MessageStop).await
     }
 
-    async fn fail(&self, error: ServingError) {
+    async fn fail(&mut self, error: ServingError) {
         let error = ApiError::from(error);
         let _ = self
             .send(
@@ -1262,6 +1275,12 @@ async fn project(
         let event = tokio::select! {
             biased;
             () = shutdown_triggered(&mut shutdown) => return,
+            () = projector.silent() => {
+                if projector.ping().await.is_err() {
+                    return;
+                }
+                continue;
+            }
             event = stream.next() => event,
             () = projector.sender.closed() => return,
         };
@@ -1464,7 +1483,9 @@ async fn messages(
         .map(str::to_owned)
         .unwrap_or(bound.model);
     let id = state.next_id("msg_icn_");
-    let mut stream = bound.invocation.generate(adapted.request);
+    let mut stream = bound
+        .invocation
+        .generate(adapted.request.into_generation_request(bound.sampling_defaults));
     if !adapted.stream {
         let (output, completion) = or_shutdown(state.shutdown(), collect(stream))
             .await?
@@ -1475,13 +1496,14 @@ async fn messages(
         .await?
         .map_err(ApiError::from)?;
     let (sender, receiver) = mpsc::channel::<Result<Event, Infallible>>(32);
-    let projector = StreamProjector {
+    let mut projector = StreamProjector {
         id,
         model: response_model,
         request_id,
         sender,
         started: 0,
         open: Vec::new(),
+        last_sent: tokio::time::Instant::now(),
     };
     let sse_shutdown = state.shutdown();
     let task_shutdown = state.shutdown();

@@ -303,6 +303,69 @@ escapes ASCII DEL (`0x7F`) in double-quoted GBNF literals and catches `unsupport
 to return `std::nullopt` rather than throwing out of Gemma 4 grammar construction, and `foreach_function`
 returns early when `tools` is not a JSON array instead of indexing a non-array JSON value.
 
+Patch 0056 scales the Jinja execution step budget (`exec_state::scale_step_budget`) from the
+2,000,000 base limit up to a 100,000,000 hard ceiling based on input array length and total JSON
+nodes via `global_from_json` (#873, #878), so templates with quadratic message/tool scans (Muse
+Glimmer 1.5, Inkling 2, DeepSeek V3.2, Gemma 4) render long agent tool-call histories cleanly while
+empty/small inputs remain tightly bounded at 2M, capability probes stay pinned at 200K via
+`set_fixed_max_steps`, and runaway loops still hit the safety ceiling cleanly. It also routes
+`range()` through `exec_state::check_step` and streamlines `for_statement::execute_impl` to avoid
+per-loop environment map copies, per-item `std::function` closures, and eager 9-key `loop` object
+allocations unless `loop` is read.
+
+Patch 0057 adds a shared `common_chat_peg_builder::stray_reasoning_close` combinator
+(`gbnf(optional(space() + literal(trimmed) + space()), "")`) and threads it across all
+thinking-capable parsers (`chat-auto-parser-generator.cpp`, `qwen3-coder.cpp`, `ergo.cpp`,
+`ministral3.cpp`, `lfm2.cpp`, `minicpm5.cpp`, `deepseek.cpp`, `gemma4.cpp`, `minimax-m3.cpp`,
+`kimi-k2.cpp`) so that when `enable_thinking` is explicitly `false` (and not continuing an
+existing message), an optional stray leading closing tag (such as `</think>`, `[/THINK]`,
+`<ctrl2>`, `</mm:think>`, `<channel|>`, or a template-specific tag like `<|end_of_thought|>`)
+is cleanly consumed without leaking into `content` or `reasoning`, while remaining monotonic
+across byte-by-byte streaming, emitting nothing in GBNF, and preserving normal leading
+whitespace, mid-content literal mentions, and `enable_thinking: true` reasoning extraction.
+It also includes `has_continuation` in `parser_cache_key` (`parsers.cpp`), detects bare
+closing tags (such as Laguna's `<assistant></think>`) as `reasoning_closed_in_prefix` in the
+generic autoparser, matches `data.generation_prompt` literally in `ministral3.cpp` when
+`reasoning_closed_in_prefix` is set, and adds `reasoning_closed_in_prefix` handling to
+`minicpm5.cpp` and `gemma4.cpp`.
+
+Patch 0058 bounds cumulative non-trivial `common_chat_schema_builder::intersect` work in
+`common/json-schema.cpp` (`MAX_INTERSECT_STEPS = 1024`, `MAX_INTERSECT_BRANCHES = 64`) and
+guards `anyOf` distribution before cloning children past the budget (#892). Pathological
+`allOf` × `anyOf` products and diamond `$ref` DAGs record an `allOf` `REASON_UNENFORCED`
+relaxation and soundly keep one side (a superset of the intersection) instead of expanding
+exponentially in memory or emitting multi-megabyte GBNFs.
+
+Patch 0059 gates `stray_reasoning_close` strictly on `reasoning_closed_in_prefix && extract_reasoning`
+in `lfm2.cpp`, `kimi-k2.cpp`, `qwen3-coder.cpp`, and `chat-auto-parser-generator.cpp` (adding
+`reasoning_closed_in_prefix` / `parse_reasoning` handling to `kimi-k2.cpp` and removing the unused
+`thinking_opened` local in `lfm2.cpp`), matching `ergo.cpp`, `gemma4.cpp`, `minicpm5.cpp`, and
+`ministral3.cpp`. Templates that ignore `enable_thinking` and leave `<think>` to the model (such as
+`LFM2.5-1.2B-Thinking` and `Kimi-K2-Thinking`) no longer mutate the compiled parser on
+`enable_thinking: false` (#918).
+
+Patch 0060 aligns `parse_class` in `common/json-schema-to-grammar.cpp` with ECMA-262 Annex B
+`CharacterRangeOrUnion` when `-` is adjacent to a character class shorthand escape (`\d`, `\w`,
+`\s`) so native GBNF grammar construction agrees with `inference/engine/chat/src/schema.rs` (#920).
+When a class shorthand escape is followed by `-` and another atom before `]`, `parse_class` now
+consumes `-` and the right atom as literal union members rather than letting the right atom start a
+subsequent range (such as `[\d-a-f]` or `[\w--f]`), and when a single atom is followed by `-` and a
+class shorthand escape (such as `[a-\d]` or `[0-\d]`), it emits both operands and literal `-` as
+union members instead of throwing `Unsupported`.
+
+Patch 0061 adds `parse_numeric_negation_expression` to `common/jinja/parser.cpp` so unary `-` is
+accepted at the start of any operand expression, including when the lexer classifies `-` after a
+keyword such as `else` or `not` as `additive_binary_operator` (as in NemoChonk's
+`... if condition else -1`) (#955). It reuses the existing `unary_expression` numeric negation
+evaluator and `depth_guard`.
+
+Patch 0062 gates synthetic `[THINK][/THINK]` prefix closing in `common/parsers/ministral3.cpp` on
+`!is_v15` so Mistral v15 (NemoChonk) templates — whose `[MODEL_SETTINGS]` block declares an explicit
+closed `reasoning_effort` domain (`low`, `high`, `max`) without a disabled mode — no longer
+synthesize a fake `enable_thinking: false` `[THINK][/THINK]` prefill or mutate the compiled parser
+when `enable_thinking` is false, while older Ministral 3 templates (`!is_v15`) keep their existing
+behavior.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

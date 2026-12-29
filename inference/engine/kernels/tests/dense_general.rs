@@ -962,6 +962,7 @@ fn native_project_rows_matches_host_reference() {
                             mapping,
                         )
                         .with_static("WS", extent as u64)
+                        .with_static("RHT", 0)
                     },
                 );
                 for device in &devices {
@@ -1000,6 +1001,7 @@ fn native_project_rows_matches_host_reference() {
                                 weight: &weight,
                                 weight_scale: &weight_scale,
                                 weight_bound: &tensor(device, DType::F32, &[0], &[]),
+                                rht: &seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[0, 0], &[]).unwrap(),
                             })
                             .unwrap()
                             .value;
@@ -1315,14 +1317,19 @@ fn native_project_rows_grouped_dense_narrow_n_parity() {
             let Some(offered) = entry.offered(&device).unwrap() else {
                 continue;
             };
-            let mut statics = seismic::NativeSpecialization::new()
-                .with_static("G", g as u64)
-                .with_static("K", k as u64)
-                .with_static("N", n as u64)
-                .with_static("WS", 0);
-            if offered.statics.iter().any(|name| name == "WB") {
-                statics = statics.with_static("WB", 0);
-            }
+            let statics = [
+                ("G", g as u64),
+                ("K", k as u64),
+                ("N", n as u64),
+                ("WS", 0),
+                ("WB", 0),
+                ("RHT", 0),
+            ]
+            .into_iter()
+            .filter(|(name, _)| offered.statics.iter().any(|declared| declared == name))
+            .fold(seismic::NativeSpecialization::new(), |spec, (name, value)| {
+                spec.with_static(name, value)
+            });
             let spec = offered.default_specialization(&statics).unwrap();
             let kernel = entry
                 .prepare(&device, &spec)
@@ -1332,6 +1339,7 @@ fn native_project_rows_grouped_dense_narrow_n_parity() {
             let src = tensor(&device, DType::BF16, &[m, g * k], &src_vals);
             let w = tensor(&device, DType::BF16, &[g * n, k], &w_vals);
             let ws = tensor(&device, DType::F32, &[0], &[]);
+            let no_rht = seismic::Tensor::from_host(&charges, seismic::Element::i32(), &[0, 0], &[]).unwrap();
             let out = kernel
                 .call(
                     &charges,
@@ -1340,6 +1348,7 @@ fn native_project_rows_grouped_dense_narrow_n_parity() {
                         weight: &w,
                         weight_scale: &ws,
                         weight_bound: &ws,
+                        rht: &no_rht,
                     },
                 )
                 .unwrap_or_else(|e| panic!("call G={g} K={k} N={n} M={m}: {e}"))
@@ -1380,11 +1389,6 @@ fn native_project_rows_grouped_dense_narrow_n_parity() {
 #[test]
 fn native_per_layer_gate_forms_across_operand_recipes() {
     let (m, d, l, p) = (1usize, 256usize, 4usize, 128usize);
-    let statics = seismic::NativeSpecialization::new()
-        .with_static("D", d as u64)
-        .with_static("L", l as u64)
-        .with_static("P", p as u64)
-        .with_static("GS", 0);
     let hidden_vals = residual(m, d, 19);
     let inputs_vals = pattern(m * l * p, 23, 1.0);
     for device in devices() {
@@ -1407,6 +1411,17 @@ fn native_per_layer_gate_forms_across_operand_recipes() {
             let Some(offered) = entry.offered(&device).unwrap() else {
                 continue;
             };
+            let statics = [
+                ("D", d as u64),
+                ("L", l as u64),
+                ("P", p as u64),
+                ("GS", 0),
+            ]
+            .into_iter()
+            .filter(|(name, _)| offered.statics.iter().any(|declared| declared == name))
+            .fold(seismic::NativeSpecialization::new(), |spec, (name, value)| {
+                spec.with_static(name, value)
+            });
             let spec = offered.default_specialization(&statics).unwrap();
             let kernel = entry
                 .prepare(&device, &spec)

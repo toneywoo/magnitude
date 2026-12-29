@@ -252,7 +252,8 @@ fn metal_gemm_4byte_offset_subviews_match_scalar_reference() {
                 .with_static("K", k as u64)
                 .with_static("N", n as u64)
                 .with_static("WS", 0)
-                .with_static("WB", 0);
+                .with_static("WB", 0)
+                .with_static("RHT", 0);
             let mut proj_spec = proj_on.default_specialization(&proj_statics).unwrap();
             proj_spec = proj_spec.with_param("TALL", tall).with_param("PACK", 0);
             if proj_on.validate(&proj_spec).is_ok() {
@@ -270,6 +271,7 @@ fn metal_gemm_4byte_offset_subviews_match_scalar_reference() {
                                 weight: &w_tensor,
                                 weight_scale: &empty_f32,
                                 weight_bound: &empty_f32,
+                                rht: &empty_glu,
                             },
                             project_rows::OutputArgs {
                                 value: &mut out_view,
@@ -358,7 +360,8 @@ fn metal_gemm_4byte_offset_subviews_match_scalar_reference() {
                 .with_static("US", 0)
                 .with_static("GB", 0)
                 .with_static("UB", 0)
-                .with_static("LB", 0);
+                .with_static("LB", 0)
+                .with_static("RHT", 0);
             let mut exp_spec = exp_on.default_specialization(&exp_statics).unwrap();
             exp_spec = exp_spec.with_param("TALL", tall).with_param("PACK", 0);
             if exp_on.validate(&exp_spec).is_ok() {
@@ -384,6 +387,7 @@ fn metal_gemm_4byte_offset_subviews_match_scalar_reference() {
                                 gate_bound: &empty_f32,
                                 up_bound: &empty_f32,
                                 glu_limit: &empty_glu,
+                                rht: &empty_glu,
                             },
                             dense_expand::OutputArgs {
                                 value: &mut out_view,
@@ -428,7 +432,12 @@ fn cuda_routed_experts_equal_tile_uses_single_descriptor_list() {
         ("F", 1152),
         ("E", 128),
         ("GS", 0),
+        ("GR", 0),
         ("US", 0),
+        ("UR", 0),
+        ("DS", 0),
+        ("DR", 0),
+        ("RHT", 0),
         ("X", 0),
         ("QS", 0),
         ("R", 1),
@@ -472,6 +481,9 @@ fn cuda_routed_experts_equal_tile_uses_single_descriptor_list() {
         ("F", 1152),
         ("E", 128),
         ("US", 0),
+        ("UR", 0),
+        ("DS", 0),
+        ("DR", 0),
         ("X", 0),
         ("QS", 0),
         ("R", 1),
@@ -668,6 +680,7 @@ fn vulkan_attention_output_unrounded_forms() {
             ("Q", 4u64),
             ("W", 64u64),
             ("OS", os),
+            ("RHT", 0u64),
         ];
         let statics = implementation
             .statics
@@ -985,22 +998,25 @@ fn routed_gate_up_part_late_4_matches_sourced_non_hits() {
             Arg::Tensor(interp.add_tensor(flt(&[tr, f, h], &tier_gate))),
             Arg::Tensor(interp.add_tensor(flt(&[tr, f, h], &tier_up))),
             Arg::Scalar(ReferenceScalar::I32(0)),
-            Arg::Tensor(interp.add_tensor(flt(&[0], &[]))),
-            Arg::Tensor(interp.add_tensor(flt(&[0], &[]))),
+            Arg::Tensor(interp.add_tensor(flt(&[0, 0], &[]))),
+            Arg::Tensor(interp.add_tensor(flt(&[0, 0], &[]))),
             Arg::Tensor(interp.add_tensor(int(&[0, 0], &[]))),
         ];
         if let Some(late_val) = late {
             args.push(Arg::Tensor(interp.add_tensor(int(&[flight, routing_words], &routing))));
             args.push(Arg::Tensor(interp.add_tensor(int(&[step.len()], &step))));
             args.push(Arg::Scalar(ReferenceScalar::I32(late_val)));
+            args.push(Arg::Tensor(interp.add_tensor(int(&[0, 0], &[]))));
             args.push(Arg::Tensor(interp.add_tensor(flt(&[m, k, f], &initial_product))));
+        } else {
+            args.push(Arg::Tensor(interp.add_tensor(int(&[0, 0], &[]))));
         }
         let outcome = interp.run(&args).unwrap();
         if let SourceTermination::Failed(failure) = outcome.termination() {
             panic!("{entry_name} failed: {failure:?}");
         }
         if late.is_some() {
-            let input_arg = outcome.inputs().find(|i| i.ordinal() == 14).unwrap();
+            let input_arg = outcome.inputs().find(|i| i.ordinal() == 15).unwrap();
             let tensor = input_arg.tensor();
             (0..tensor.element_count()).map(|i| tensor.read(i).unwrap() as f32).collect()
         } else {
@@ -1039,11 +1055,26 @@ fn vulkan_operand_recipes_form_across_targets() {
     ];
 
     let make_req = |entry: &'static str, elements: &[(&str, Element)], statics: &[(&str, u64)]| {
+        let mut statics_map: std::collections::BTreeMap<String, u64> =
+            statics.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect();
+        let defaults: &[&str] = match entry {
+            "attention_output" | "attention_project" | "dense_expand" | "project_rows" | "readout_head_rows" => &["RHT"],
+            "routed_experts" => &["GR", "UR", "DS", "DR", "RHT"],
+            "routed_experts_up" => &["UR", "DS", "DR", "RHT"],
+            "routed_expand" => &["GR", "UR", "SGS", "SUS", "RHT", "SRHT"],
+            "routed_gate_up" => &["GR", "UR", "RHT"],
+            "routed_down" => &["DS", "DR"],
+            "routed_output" => &["DS", "DR", "SDS", "RHT", "SRHT"],
+            _ => &[],
+        };
+        for &name in defaults {
+            statics_map.entry(name.to_owned()).or_insert(0);
+        }
         KernelRequest {
             backend: BackendName::Vulkan,
             entry,
             elements: elements.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect(),
-            statics: statics.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect(),
+            statics: statics_map,
         }
     };
 

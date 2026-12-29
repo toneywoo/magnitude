@@ -81,6 +81,9 @@ fn memory_call_with_reading<T>(
     fallback: fn(String) -> ExecutionError,
 ) -> Result<T, ExecutionError> {
     result.map_err(|error| {
+        if error == vk::Result::ERROR_DEVICE_LOST {
+            memory.invalidate_instance();
+        }
         tracing::debug!(
             call = what,
             vk_result = ?error,
@@ -1840,7 +1843,11 @@ impl Device {
         let (range, carved) = self
             .inner
             .memory
-            .allocate_for(&self.inner.device, &pool, bytes, alignment, &self.opened.stores, entry)?;
+            .allocate_for(&self.inner.device, &pool, bytes, alignment, &self.opened.stores, entry)
+            .map_err(|error| match error {
+                ExecutionError::DeviceLost(_) => self.inner.lose(error),
+                other => other,
+            })?;
         Ok(Buffer::new(self.inner.clone(), range, Some(carved)))
     }
 
@@ -1866,7 +1873,14 @@ impl Device {
         entry: &Arc<dyn Entry>,
         fill: seismic_memory::SlabFill,
     ) -> Result<Buffer, ExecutionError> {
-        let range = self.inner.memory.block_kinds(&self.inner.device, kinds, bytes, entry)?;
+        let range = self
+            .inner
+            .memory
+            .block_kinds(&self.inner.device, kinds, bytes, entry)
+            .map_err(|error| match error {
+                ExecutionError::DeviceLost(_) => self.inner.lose(error),
+                other => other,
+            })?;
         // Freed by its drop where zeroing fails.
         let buffer = Buffer::new(self.inner.clone(), range, None);
         if fill == seismic_memory::SlabFill::Zeroed {
@@ -2630,12 +2644,7 @@ impl Inner {
         properties: Properties,
     ) -> Result<Self, OpenError> {
         let target = info.formation(&properties);
-        let usage_before = memory_budget(
-            &instance,
-            physical,
-            &info.allocation.device_heaps,
-        )
-        .heap_usage_bytes;
+        let budgets_before = heap_budgets(&instance, physical);
         let raw = instance.raw();
         let mut extensions: Vec<&CStr> = device_info::FLOOR_EXTENSIONS.to_vec();
         // Enabled wherever the device supports it, whether or not formation
@@ -2778,7 +2787,7 @@ impl Inner {
             .then(|| ash::khr::pipeline_executable_properties::Device::new(raw, &device));
         // The tables: the device's own block on the device placement's
         // first kind, held as the driver's memory (`Inner::tables`).
-        let formed = Memory::new(&info, &device, instance.clone(), physical, usage_before)
+        let formed = Memory::new(&info, &device, instance.clone(), physical, &budgets_before)
             .map_err(|reason| OpenError::Creation(reason.into()))
             .and_then(|memory| {
                 let tables = memory

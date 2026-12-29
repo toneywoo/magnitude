@@ -1,8 +1,8 @@
 import { Option } from "effect"
 import { comparisonTokensPerSecond, localModelResidency, type DrafterTarget, type LocalModel, type LocalModelAssessment, type LocalModelDeveloper, type LocalModelFamily, type ModelResidency, type ModelTransferProgress, type RecommendedModel, type SpeculativeMethod, type UnsupportedLocalModel } from "@magnitudedev/sdk"
-import { describeModelLoadFailure, fitPlacementPhrase, modelDownloadFailureMessage, modelFailureLabel, formatStorageSize, ladderBitWidths, localModelQuantName, localModelSizeBytes, quantBitWidth, unsupportedReasonMessages, type LocalModelCommandStatus, type ServingMemory } from "@magnitudedev/client-common"
+import { describeModelLoadFailure, drafterCandidateSelectable, drafterWithheldNote, fitPlacementPhrase, modelDownloadFailureMessage, modelFailureLabel, formatStorageSize, ladderBitWidths, localModelQuantName, localModelSizeBytes, quantBitWidth, unsupportedReasonMessages, type LocalModelCommandStatus, type ServingMemory } from "@magnitudedev/client-common"
 import { labForDeveloper } from "../model-logo"
-import { modelCommandNotice } from "../model-error"
+import { modelCommandNotice, modelRemovalNotice } from "../model-error"
 import type { DiscoveredModel } from "./onboarding"
 import type { OfferedModel } from "./expanding-model"
 import type { RunnableFamily } from "./explore-view"
@@ -83,7 +83,7 @@ const activeDevicesLabel = (model: LocalModel): string | null => {
 
 /** One quant as this machine would run it, from its assessment. */
 export const quantView = (
-  quant: { readonly key: string; readonly name: string; readonly repository: string | null; readonly sizeBytes: number; readonly downloadBytes: number; readonly drafterBytes?: number; readonly drafterTarget?: DrafterTarget; readonly customContext?: number | null },
+  quant: { readonly key: string; readonly name: string; readonly repository: string | null; readonly sizeBytes: number; readonly downloadBytes: number; readonly drafterBytes?: number; readonly drafterTarget?: DrafterTarget; readonly customContext?: number | null; readonly onThisComputer?: string | null },
   assessment: LocalModelAssessment | null,
   memory: ServingMemory,
   measuring = false,
@@ -119,6 +119,7 @@ export const quantView = (
     placement: fits ? tiersOf(fits, memory) : [],
     ...(mesh && mesh.gpuCount > 1 ? { gpuCount: mesh.gpuCount, gpuSplits } : {}),
     ...(mesh?.singleGpuReason ? { singleGpuReason: mesh.singleGpuReason } : {}),
+    ...(quant.onThisComputer ? { onThisComputer: quant.onThisComputer } : {}),
     servedContext: fits?.served.contextLength ?? null,
     customContext: quant.customContext ?? null,
     tightFitContext,
@@ -183,12 +184,14 @@ const locationOf = (model: LocalModel): string | null => {
 const drafterOf = (model: LocalModel): OwnedModel["drafter"] => {
   const attached = Option.getOrNull(model.drafter)
   if (attached) return { method: attached.verdict._tag === "Bound" ? methodName[attached.verdict.method._tag] : attached.label, sizeBytes: attached.sizeBytes, attached: true }
+  if (model.drafterChoice._tag === "None" || model.drafterWithheld || model.drafterPending) return null
   const recommended = Option.getOrNull(model.recommendedDrafter)
-  if (recommended) return { method: Option.match(recommended.method, { onNone: () => recommended.label, onSome: method => methodName[method._tag] }), sizeBytes: recommended.sizeBytes, attached: false }
-  if (model.drafterChoice._tag === "None" || model.drafterWithheld) return null
+  if (recommended && drafterCandidateSelectable(recommended)) {
+    return { method: Option.match(recommended.method, { onNone: () => recommended.label, onSome: method => methodName[method._tag] }), sizeBytes: recommended.sizeBytes, attached: false }
+  }
   return Option.match(Option.flatMap(model.explore, explore => explore.drafter), {
     onNone: () => null,
-    onSome: drafter => ({ method: methodName[drafter.method._tag], sizeBytes: drafter.sizeBytes, attached: true }),
+    onSome: drafter => ({ method: methodName[drafter.method._tag], sizeBytes: drafter.sizeBytes, attached: false }),
   })
 }
 
@@ -222,15 +225,47 @@ const unsupportedOf = (assessment: LocalModelAssessment | null): string | null =
   return reasons || assessment.detail.trim() || "Magnitude can’t run this model"
 }
 
+/**
+ * Whether an explicitly pinned, bound drafter is implicated in a `DoesNotFit` verdict:
+ * the model doesn't fit at its current context, has no verified `tightFitContext` recovery option,
+ * and carries an attached `Bound` drafter whose memory overhead can account for the shortfall
+ * (`assessment.deficitBytes <= drafter.verdict.memoryBytes`).
+ */
+export const pinnedDrafterBlocksFit = (model: LocalModel): boolean => {
+  if (model.drafterChoice._tag !== "Reference") return false
+  const assessment = assessmentOf(model)
+  if (assessment?._tag !== "DoesNotFit") return false
+  if (Option.isSome(assessment.tightFitContext)) return false
+  const attached = Option.getOrNull(model.drafter)
+  if (attached === null || attached.verdict._tag !== "Bound") return false
+  return attached.verdict.memoryBytes > 0 && assessment.deficitBytes <= attached.verdict.memoryBytes
+}
+
 /** A model on this computer as the Your models list shows it. */
 export const ownedModel = (
   model: LocalModel,
   memory: ServingMemory,
   commandStatus?: LocalModelCommandStatus,
+  section: "visible" | "hidden" = "visible",
 ): OwnedModel => {
   const developer = Option.getOrNull(developerOf(model))
   const assessment = assessmentOf(model)
-  const quant = quantOf(model, memory)
+  const assessed = quantOf(model, memory)
+  // The service may leave a model whose files aren't here in Assessing for good, so its row never waits on that.
+  const quant = model.acquisitionState._tag === "NotInstalled" ? { ...assessed, measuring: false } : assessed
+  const acquisition = model.acquisitionState
+  const removalPending = acquisition._tag === "Removing" || (commandStatus?.pendingOperations.includes("remove") ?? false)
+  const managementPending = removalPending || (commandStatus?.pendingOperations.some(
+    operation => operation === "hide" || operation === "unhide",
+  ) ?? false)
+  const visibilityOperation = section === "hidden" ? "unhide" : "hide"
+  const removalFailure = commandStatus?.failures.find(({ operation }) => operation === "remove")
+  const visibilityFailure = commandStatus?.failures.find(({ operation }) => operation === visibilityOperation)
+  const removalNotice = removalPending ? undefined
+    : acquisition._tag === "RemoveFailed" ? modelRemovalNotice(acquisition.failure)
+    : removalFailure ? modelCommandNotice(removalFailure) : undefined
+  const visibilityNotice = visibilityFailure ? modelCommandNotice(visibilityFailure) : undefined
+  const managementNotices = [removalNotice, visibilityNotice].filter(notice => notice !== undefined)
   return {
     modelId: model.modelId,
     name: model.presentation.displayName,
@@ -243,11 +278,16 @@ export const ownedModel = (
     location: locationOf(model),
     found: Option.exists(model.origin, origin => origin._tag === "Found"),
     drafter: drafterOf(model),
+    drafterPending: model.drafterPending && Option.isNone(model.drafter),
+    drafterWithheldNote: Option.getOrNull(drafterWithheldNote(model)),
+    drafterBlocksFit: pinnedDrafterBlocksFit(model),
     drafterChoosable: true,
     searchText: `${model.presentation.displayName} ${quant.repository ?? ""} ${quant.name}`,
     unsupported: unsupportedOf(assessment),
     assessmentFailure: model.servingState._tag === "Failed" ? (model.servingState.failure.message || "Couldn’t check how this model runs") : null,
     failure: failureOf(model, commandStatus),
+    managementPending,
+    managementNotices,
     downloadFailure: model.acquisitionState._tag === "InstallFailed" || model.acquisitionState._tag === "UpdateFailed" ? modelDownloadFailureMessage(model.acquisitionState.failure) : null,
     activeDevices: activeDevicesLabel(model),
   }
@@ -305,7 +345,13 @@ export const offeredFromRecommendation = (recommendation: RecommendedModel, mode
     fineTuneOf: null,
     drafter: drafter ? { method: methodName[drafter.method._tag], sizeBytes: drafter.sizeBytes } : null,
     contextLimit: assessment?._tag === "Fits" ? assessment.profile.contextLength : null,
-    quants: ladderOf(rungs.map(model => ({ ...quantOf(model, memory), drafterBytes: Option.isSome(model.explore) && !model.drafterWithheld ? drafter?.sizeBytes ?? 0 : 0, drafterWithheld: model.drafterWithheld, missingDiskBytes: missingDiskBytes(model, freeDiskBytes) }))),
+    quants: ladderOf(rungs.map(model => ({
+      ...quantOf(model, memory),
+      drafterBytes: Option.isSome(model.explore) && !model.drafterWithheld ? drafter?.sizeBytes ?? 0 : 0,
+      drafterWithheld: model.drafterWithheld,
+      drafterWithheldNote: Option.getOrNull(drafterWithheldNote(model)),
+      missingDiskBytes: missingDiskBytes(model, freeDiskBytes),
+    }))),
     recommended: Option.getOrNull(recommendation.chosen),
     checking: false,
   }

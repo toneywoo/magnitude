@@ -38,7 +38,7 @@ import {
   type ToolOutputPage,
   type WithdrawnMessage,
 } from "@magnitudedev/acn-protocol/schemas/session"
-import { emptySessionConfig, type SessionConfig, SessionView, type SessionPage, type SessionSummary } from "@magnitudedev/acn-protocol/schemas/transcript"
+import { DEFAULT_MAX_TOOL_CALLS_PER_TURN, emptySessionConfig, type SessionConfig, SessionView, type SessionPage, type SessionSummary } from "@magnitudedev/acn-protocol/schemas/transcript"
 import { committedSessionRecord, isSessionStoreError, SessionStore, type SessionRecord, type SessionStoreError } from "@magnitudedev/storage"
 import { compilePatchMap, patchStream } from "@magnitudedev/utils/patch"
 import { AttachmentRejected, materializeMessage } from "./attachments"
@@ -49,7 +49,7 @@ import { AgentEngine, settled } from "./engine"
 import { AgentInference } from "./inference"
 import { makeInstances } from "./instances"
 import { tokensOfChars } from "./policy"
-import { SYSTEM_PROMPT } from "./prompt"
+import { type AgentPromptSettings, buildSystemPrompt, EMPTY_AGENT_PROMPT_SETTINGS } from "./prompt"
 import { Live } from "./projections/live"
 import { Seen } from "./projections/seen"
 import { exists, Session } from "./projections/session"
@@ -57,7 +57,7 @@ import { Step } from "./projections/step"
 import { runningTurn, Turn } from "./projections/turn"
 import { Transcript } from "./projections/transcript"
 import { estimatedPromptTokens, Window } from "./projections/window"
-import { AgentSkills, type BackoffWake, CurrentSession, InferenceObserver, type StepConfig } from "./services"
+import { AgentSettings, AgentSkills, type BackoffWake, CurrentSession, InferenceObserver, type StepConfig } from "./services"
 import { machineShell, renderToolDefinitions } from "./tools"
 import { resolvePath } from "./tools/paths"
 import { TurnWorker } from "./worker"
@@ -145,10 +145,13 @@ type Parts = Effect.Effect.Success<ReturnType<ReturnType<typeof AgentFacade.make
 
 const ms = (time: DateTime.Utc) => DateTime.toEpochMillis(time)
 
-const defaultPrefixTokens = (() => {
+const baseToolPrefixChars = (() => {
   const shell = machineShell()
-  return tokensOfChars(SYSTEM_PROMPT.length + renderToolDefinitions(shell).length + 180)
+  return renderToolDefinitions(shell).length + 180
 })()
+
+const prefixTokensFor = (prompt: AgentPromptSettings): number =>
+  tokensOfChars(buildSystemPrompt({ tools: true, ...prompt }).length + baseToolPrefixChars)
 
 const toGenerationParams = (
   reasoningEffort: Option.Option<string>,
@@ -176,13 +179,19 @@ const summaryOf = (record: SessionRecord, running: boolean): SessionSummary => (
   running,
 })
 
-const viewOf = (record: SessionRecord, parts: Parts, contextLimit: Option.Option<number>, config: SessionConfig): SessionView => ({
+const viewOf = (
+  record: SessionRecord,
+  parts: Parts,
+  contextLimit: Option.Option<number>,
+  config: SessionConfig,
+  prefixTokens: number,
+): SessionView => ({
   config,
   session: summaryOf(record, Option.isSome(runningTurn(parts.turn))),
   activeTurnId: Option.map(runningTurn(parts.turn), (turn) => turn.turnId),
   model: parts.session.model,
   context: {
-    used: estimatedPromptTokens(parts.window, defaultPrefixTokens),
+    used: estimatedPromptTokens(parts.window, prefixTokens),
     limit: contextLimit,
   },
   transcript: parts.transcript,
@@ -329,6 +338,15 @@ export const SessionsLive = Layer.scoped(
     const inference = yield* AgentInference
     const observer = yield* InferenceObserver
     const skills = yield* AgentSkills
+    const agentSettings = yield* Effect.serviceOption(AgentSettings)
+    const resolveMaxToolCalls = Option.match(agentSettings, {
+      onNone: () => Effect.succeed(DEFAULT_MAX_TOOL_CALLS_PER_TURN),
+      onSome: (s) => s.maxToolCallsPerTurn,
+    })
+    const resolvePromptSettings = Option.match(agentSettings, {
+      onNone: () => Effect.succeed(EMPTY_AGENT_PROMPT_SETTINGS),
+      onSome: (s) => s.prompt,
+    })
     const listObserver = yield* SessionListObserver
     const fs = yield* FileSystem
     const path = yield* Path
@@ -420,6 +438,7 @@ export const SessionsLive = Layer.scoped(
           Effect.provideService(AgentInference, inference),
           Effect.provideService(InferenceObserver, observer),
           Effect.provideService(AgentSkills, skills),
+          Option.isSome(agentSettings) ? Effect.provideService(AgentSettings, agentSettings.value) : (effect) => effect,
           Effect.provide(platform),
         )
 
@@ -557,6 +576,7 @@ export const SessionsLive = Layer.scoped(
         }).pipe(Effect.provide(platform))
 
         const params = toGenerationParams(request.reasoningEffort, request.settings)
+        const maxToolCalls = yield* resolveMaxToolCalls
         // Serialize only acceptance with preference edits so a slow send never overwrites
         // permissions (`mode`) or `cwd` on an existing session.
         return yield* instance.acceptance.withPermits(1)(Effect.gen(function* () {
@@ -574,7 +594,7 @@ export const SessionsLive = Layer.scoped(
             cwd: creating ? Option.some(workingDirectory) : prefs.cwd,
           }
           const accepted = yield* decide(instance, request.sessionId, instance.facade.mutations.run(Commands.send({
-            messageId: request.messageId, parts: materialized.parts,
+            messageId: request.messageId, parts: materialized.parts, maxToolCalls,
             onAccept: Ref.set(instance.pendingSend, Option.some({
               step: { model: request.model, params, capabilities }, preferences: config,
             })),
@@ -661,7 +681,9 @@ export const SessionsLive = Layer.scoped(
           ),
           Stream.mapEffect(([record, parts, limit, config]) => Option.match(record, {
             onNone: () => Effect.fail(new SessionNotFound({ sessionId })),
-            onSome: (found) => Effect.succeed(viewOf(found, parts, limit, config)),
+            onSome: (found) => Option.isSome(parts.window.promptTokens)
+              ? Effect.succeed(viewOf(found, parts, limit, config, 0))
+              : Effect.map(resolvePromptSettings, (prompt) => viewOf(found, parts, limit, config, prefixTokensFor(prompt))),
           })),
         )
         const events = patchStream(views as Stream.Stream<never, SessionNotFound>, viewPatches as never).pipe(

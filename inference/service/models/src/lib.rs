@@ -45,7 +45,8 @@ mod weight_lineage;
 mod windows_watch;
 
 pub use cache::{
-    CachedModelAssessment, CachedModelPresentation, ModelCache, ModelCacheWorkspace, ModelIndexKind,
+    CachedCatalogFacts, CachedExploreDrafterFit, CachedLocalModelEnrichment, CachedModelAssessment,
+    CachedModelPresentation, ModelCache, ModelCacheWorkspace, ModelIndexKind,
 };
 pub use catalog::{
     CatalogBaseId, CatalogDiagnostic, CatalogLockAdvance, CatalogQuant, CatalogVariantId,
@@ -58,7 +59,7 @@ pub use catalog::{
 pub use catalog_acquisition::{AcquiredCatalogModel, AcquiredDrafter, AcquiredFile};
 pub use custom_models::{
     CustomModelEnrichment, CustomModelEnrichmentResult, CustomModelFacts, DrafterContent,
-    ManagedLocalModels,
+    ManagedLocalModels, ServingModelSnapshot,
 };
 pub use download_service::{ManagedModelDownloads, ModelAcquisition};
 pub use header_cache::HeaderSeed;

@@ -29,7 +29,8 @@ pub use seismic_lang::precision::{Finite, Limit, PrecisionPolicy, SpecialPolicy,
 pub use seismic_native_cpu::repack::ScaledCodeRows;
 pub use seismic_runtime::native::graph::DagNode;
 pub use seismic_runtime::{
-    quiesce_for_process_exit, BatchOpKind, DeviceLocalHeadroom, DirectExternalOp, HostTierHeadroom,
+    harden_process_dll_search, quiesce_for_process_exit, BatchOpKind, DeviceLocalHeadroom,
+    DirectExternalOp, HostTierHeadroom,
 };
 /// Numerical comparison helpers used by validation frontends, and the one
 /// selector of the backends a test runs on.
@@ -413,8 +414,8 @@ pub use seismic_native_cpu as cpu;
 pub use seismic_runtime::api::tensor::RecordPlacement;
 pub use seismic_runtime::api::HostRegion;
 pub use seismic_runtime::api::{
-    CallError, OutputError, RegionError, SharedWordError, TensorError, ViewChargeError,
-    WorkflowError,
+    CallError, CompletionOutcome, OutputError, RegionError, SharedWordError, TensorError,
+    ViewChargeError, WorkflowError,
 };
 
 /// The largest block a dedicated device's allocator takes from its driver
@@ -502,8 +503,9 @@ pub use seismic_runtime::native::{
 };
 pub use seismic_topology::{
     discrete_host_aperture_reserve, discrete_host_aperture_usable, mirrors_upload_to_device,
-    unified_multi_heap_device_local_reserve, vulkan_non_device_local_submit_reserve,
-    wddm_non_local_headroom, wddm_non_local_reserve, wddm_non_local_room, AccessPath,
+    shared_discrete_host_aperture_share, unified_multi_heap_device_local_reserve,
+    vulkan_non_device_local_submit_reserve, wddm_non_local_headroom, wddm_non_local_reserve,
+    wddm_non_local_room, wddm_shared_aperture_multiplier, AccessPath,
     AccessPathId, AllocationLimit, Availability, CacheSize,
     Contract, DeviceMemory, DeviceTopology, Diagnostic, DiagnosticSource, DrmMemory, Executor,
     ExecutorId, ExecutorKind, ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity,
@@ -5938,6 +5940,11 @@ impl NativeGraphSequence {
             .submit_signaled()
             .map(|(inner, sync)| (NativeGraphCompletion { inner }, TransferSync { inner: sync }))
     }
+    pub fn submit_on_transfer(self, transfer: &Transfer) -> Result<(u64, TransferSync), TransferError> {
+        self.inner
+            .submit_on_transfer(&transfer.inner)
+            .map(|(value, sync)| (value, TransferSync { inner: sync }))
+    }
 }
 
 /// Node handles returned by [`NativeGraphSequence::push_pipelined_all_reduce_dag`]
@@ -6038,6 +6045,9 @@ impl NativeGraphCompletion {
     }
     pub fn wait(self) -> Result<(), CallError> {
         self.inner.wait()
+    }
+    pub fn wait_outcome(self) -> CompletionOutcome {
+        self.inner.wait_outcome()
     }
 }
 

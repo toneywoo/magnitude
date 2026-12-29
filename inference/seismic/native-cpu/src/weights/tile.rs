@@ -808,6 +808,16 @@ pub(super) unsafe fn tile<C: Codes, K: Coefficients, const STORAGE: usize, V: Ve
 ) {
     let (blocks, strips) = (crate::quant::blocks(k), m.div_ceil(R));
     assert!(x.len() == strips * blocks && out.len() == m * n, "{m} x {n} products of {blocks} blocks");
+    #[cfg(target_arch = "aarch64")]
+    if const { C::IS_TRELLIS && !K::BIASED && K::UNIT == PACKET } && V::QUANTIZED_DOTS >= 1 {
+        unsafe { C::aarch64_trellis_tile_q8::<STORAGE, V, R>(first, geometry, n, x, m, k, out) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if const { C::IS_TRELLIS && !K::BIASED && K::UNIT == PACKET } && V::AVX512_VNNI {
+        unsafe { C::x86_trellis_tile_q8_avx512::<STORAGE, V, R>(first, geometry, n, x, m, k, out) };
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if const { C::PANEL.is_some() && V::QUANTIZED_DOTS >= 1 } && m == 1 {
         if unsafe { tile_single_panel::<C, K, STORAGE, V, R>(first, geometry, n, x, k, out) } {
@@ -978,7 +988,7 @@ pub(super) unsafe fn tile<C: Codes, K: Coefficients, const STORAGE: usize, V: Ve
                     let s_ptr = At::group(&rows[r], b * (Q8_BLOCK / STORAGE))
                         .field(RowPlaneRole::Supers, 1, 8)
                         .0;
-                    rel[r] = unsafe { scales::Ue4m3::read(s_ptr) * 0.0625f32 };
+                    rel[r] = unsafe { scales::Ue4m3::read(s_ptr) * C::TRELLIS_REL_SCALE_FACTOR };
                 }
                 let mut res_panel = Panel([[0; 32]; STEPS]);
                 unsafe { convert_trellis_residual::<C, STORAGE>(&rows, b, packets, least, &mut res_panel) };

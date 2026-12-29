@@ -155,24 +155,31 @@ native attention_output for metal from "metal/attention_output.metal":
 # (Metal: batched GEMV class, no INT8 path.)
 native attention_output for cuda from "cuda/attention_output.cu":
     static (D, SN, IN, Q, W, OS, RHT)
-    let RHT_SHARED_RESERVE = 9216 + form(OW, GEMV_RECORDS) * 8192 + (1 - form(OW, GEMV_RECORDS)) * form(OW, S8_ENTRIES) * (16384 - 12288 * min(1, axis(OW, CODES) / 8))
+    let RHT_BIAS = min(1, axis(OW, COEFF_BIAS))
+    let RHT_PAIR = 4 + RHT_BIAS
+    let RHT_TRELLIS = min(1, axis(OW, CODES) / 8)
+    let RHT_TRELLIS_OP = RHT_TRELLIS * (1 - min(1, axis(OW, CODES_OFFSET) / 9)) * (1 - min(1, axis(OW, CODE_HIGH_BITS)))
+    let RHT_TRELLIS_BYTES = RHT_TRELLIS * (SHARED_ROW_TRELLIS_RAW_BYTES + RHT_TRELLIS_OP * (SHARED_ROW_TRELLIS_BYTES - SHARED_ROW_TRELLIS_RAW_BYTES))
+    let RHT_SHARED_RESERVE = 9216 + form(OW, GEMV_RECORDS) * 8192 + (1 - form(OW, GEMV_RECORDS)) * (RHT_TRELLIS_BYTES + (1 - RHT_TRELLIS) * form(OW, S8_ENTRIES) * 16384)
+    let RHT_SHARED_LIMIT = min(device.shared_bytes_per_group, device.shared_bytes_per_unit / 2) * (1 - RHT_BIAS) * (1 - min(1, operands(OW))) + device.shared_bytes_per_group * (1 - (1 - RHT_BIAS) * (1 - min(1, operands(OW))))
     where Q * W > 0 and (RHT == 0 or operands(OW) == 0)
     project dense single (output_weight)
     scratch rht_staged bytes (M * Q * W * 2) when RHT != 0 and (M <= 16 or INT8 == 0)
-    launch attention_output_rht_stage before gemv when RHT != 0 and (M > 1 or Q * W * SHARED_ROW_PAIR_BYTES / 2 + RHT_SHARED_RESERVE > device.shared_bytes_per_group) and (M <= 16 or INT8 == 0):
+    launch attention_output_rht_stage before gemv when RHT != 0 and (M > 1 or Q * W * RHT_PAIR / 2 + RHT_SHARED_RESERVE > RHT_SHARED_LIMIT) and (M <= 16 or INT8 == 0):
         reads (INT8, OPERAND)
         staging
-        threadgroups (M, 1, 1)
+        threadgroups (M, ceil_div(Q * W, 2048), 1)
         threads_per_threadgroup (256, 1, 1)
 
-# Vulkan: the `dense` projection (single) over the gated rows read in place,
-# its GEMM splitting K SPLIT ways.
+# Vulkan: the `dense` projection (single) over the gated rows read in place
+# (or pre-staged through RHT256 into `rht_staged` when RHT != 0), its GEMM
+# splitting K SPLIT ways.
 native attention_output for vulkan from "vulkan/attention_output.comp":
     static (D, SN, IN, Q, W, OS, RHT)
     where Q * W > 0 and (RHT == 0 or operands(OW) == 0)
-    scratch rht_staged bytes (M * Q * W * 2) when RHT != 0 and M > PROJECTION_GEMV_MAX_M
+    scratch rht_staged bytes (M * Q * W * 2) when RHT != 0
     project dense single (output_weight)
-    launch attention_output_rht_stage before gemm when RHT != 0 and M > PROJECTION_GEMV_MAX_M:
+    launch attention_output_rht_stage before stage when RHT != 0:
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -1217,8 +1224,8 @@ native attention_prefill for vulkan from "vulkan/attention_prefill.comp":
     let VECTOR = VK * (1 - min(KS, 1)) * max(1 - min(64 % G, 1), 1 - min(G * ((2 * P + S) / 32) / 33, 1)) * (1 - min((2 * P + S) / 2048, 1))
     let PREFILL_PARTS = max(1, ceil_div(SPLIT_GROUPS, ceil_div(M, max(1, ROWS / G)) * KV))
     let VECTOR_PARTS = max(1, ceil_div(PARTS, max(1, M * SLICES)))
-    let FLASH_WINDOW = 64 + 192 * (device.matrix * device.wide_accumulators + (1 - device.matrix) * (1 - min(1, device.subgroup_width / 64)))
-    let ROUND_BUDGET = device.units * (1048576 + device.matrix * 1048576)
+    let FLASH_WINDOW = 64 + 192 * device.wide_accumulators
+    let ROUND_BUDGET = device.units * (262144 + 786432 * (1 - device.matrix) * device.wide_accumulators + 1835008 * device.matrix)
     let ROUND_TILES = max(4, ROUND_BUDGET / max(1, M * KV * G * ((2 * P + S) / 32) * ceil_div(2 * P + S, FLASH_WINDOW) * PREFILL_PARTS))
     let ROUNDS = max(1, MATRIX * ceil_div(ceil_div(T + M, 32), PREFILL_PARTS * ROUND_TILES))
     where KR <= 1 and (KS == 0 or B == 0) and NQ <= 1 and RA <= 1 and RT <= 1 and (RA == 0 or (2 * P + S) % 64 == 0 or (2 * P + S) == 32) and RO <= 1 and (RO == 0 or (P > 0 and I == 0 and U == 0)) and VK <= 1 and SK <= 1 and (I == 0 or I == (2 * P + S)) and (U == 0 or U == 1 or U == (2 * P + S)) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S) % 32 == 0 and P % ((2 * P + S) / 32) == 0 and ((VECTOR == 0 and SLICES == 1) or (VECTOR == 1 and G % SLICES == 0 and ((G / SLICES) * ((2 * P + S) / 32) <= 32 or SLICES == G) and (SLICES == 1 or G % (SLICES / 2) != 0 or (2 * G / SLICES) * ((2 * P + S) / 32) > 32))) and (MATRIX == 1 or (VECTOR == 1 and ROWS == 64 and SPLIT_GROUPS == 256 and SIMDS * (G / SLICES) * 8 + max(SIMDS, ceil_div(G / SLICES, 2)) * (2 * P + S) * 4 <= device.shared_bytes_per_group)) and (MATRIX == 0 or (SPAN == 32 and PARTS == 16 and SIMDS == 4 and ((2 * P + S) <= 64 or (2 * P + S) % 64 == 0) and ((2 * P + S) <= 256 or (2 * P + S) % 256 == 0) and G <= ROWS and ROWS / G <= 32 and 64 * (min((2 * P + S), 256) + 8) + ROWS / 16 * 2048 <= device.shared_bytes_per_group)) and (AB == 0 or MATRIX == 0)
@@ -1997,8 +2004,8 @@ native attention_prefill_k8v4 for vulkan from "vulkan/attention_prefill_k8v4.com
     static (KV, G, P, S, I, U, F, NQ, N, NV, B, KC, KP, VC, VP, SK, RA, RT, RO, VK)
     params (arithmetic ROWS in [64, 128] default 64, arithmetic SPLIT_GROUPS in [256, 128, 512] default least where SPLIT_GROUPS / 4 >= device.units or SPLIT_GROUPS == 512)
     let PREFILL_PARTS = max(1, ceil_div(SPLIT_GROUPS, ceil_div(M, ROWS / G) * KV))
-    let FLASH_WINDOW = 64 + 192 * (device.matrix * device.wide_accumulators + (1 - device.matrix) * (1 - min(1, device.subgroup_width / 64)))
-    let ROUND_BUDGET = device.units * (1048576 + device.matrix * 1048576)
+    let FLASH_WINDOW = 64 + 192 * device.wide_accumulators
+    let ROUND_BUDGET = device.units * (262144 + 786432 * (1 - device.matrix) * device.wide_accumulators + 1835008 * device.matrix)
     let ROUND_TILES = max(4, ROUND_BUDGET / max(1, M * KV * G * ((2 * P + S) / 32) * ceil_div(2 * P + S, FLASH_WINDOW) * PREFILL_PARTS))
     let ROUNDS = max(1, ceil_div(ceil_div(T + M, 32), PREFILL_PARTS * ROUND_TILES))
     where NQ == N and RA == 0 and RT == 0 and RO == 0 and VK == 0 and SK <= 1 and 32 * KC == AFFINE_KEY_BITS * (2 * P + S) and 32 * VC == AFFINE_VALUE_BITS * (2 * P + S) and AFFINE_GROUP * KP == 2 * (2 * P + S) and KP == VP and (I == 0 or I == 2 * P + S) and (U == 0 or U == 1 or U == 2 * P + S) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S == 32 or 2 * P + S == 64 or 2 * P + S == 128 or 2 * P + S == 256 or 2 * P + S == 512) and P % ((2 * P + S) / 32) == 0 and G <= ROWS and ROWS / G <= 32 and 64 * (min(2 * P + S, 256) + 8) + ROWS / 16 * 2048 <= device.shared_bytes_per_group

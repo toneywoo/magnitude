@@ -21,13 +21,13 @@ use magnitude_service_contracts::models::{
     LocalModelState, LocalModels, MeasurementState, ModelAssessmentDomainSnapshot,
     ModelAssessmentEntry, ModelAssessmentEntryState, ModelAssessmentSubject, ModelAssessments,
     ModelAssessmentsInvalidation, ModelAssessmentsSnapshot, ModelFailure as DomainModelFailure,
-    ModelId, ServingProfile,
+    ModelId, ModelServingConfiguration, ServingProfile,
 };
-use magnitude_service_models::CachedModelAssessment;
+use magnitude_service_models::{CachedModelAssessment, servable_model_bundle_key_for_bundle};
 
 use assessor::{
-    AssessmentOutcome, AssessmentPriority, AssessmentWork, AssessmentWorkKey, ModelAssessor,
-    inventory_model_failure,
+    AssessmentAdmission, AssessmentOutcome, AssessmentWork, AssessmentWorkKey, BackgroundPriority,
+    ModelAssessor, inventory_model_failure,
 };
 use environment::AssessmentEnvironment;
 use measurement::MeasurementStatus;
@@ -142,17 +142,17 @@ impl<K: Ord + Clone, V> BoundedMap<K, V> {
 }
 
 /// Top global catalog ladders (by descending intelligence) promoted into
-/// [`AssessmentPriority::CatalogFrontier`].
+/// [`BackgroundPriority::CatalogFrontier`].
 pub(crate) const FRONTIER_GLOBAL_LADDERS: usize = 6;
 /// Top US-developer catalog ladders (by descending intelligence) promoted into
-/// [`AssessmentPriority::CatalogFrontier`] so toggling US-only Picks is also fast.
+/// [`BackgroundPriority::CatalogFrontier`] so toggling US-only Picks is also fast.
 pub(crate) const FRONTIER_US_LADDERS: usize = 3;
 
 /// Priority and ordering metadata for one catalog/local assessment target, shared across
 /// initial scheduling, bounded queue draining, and incremental post-measurement refinish.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CatalogScheduleKey {
-    pub(crate) priority: AssessmentPriority,
+    pub(crate) priority: BackgroundPriority,
     pub(crate) order_rank: usize,
     pub(crate) batch_group: String,
 }
@@ -160,7 +160,7 @@ pub(crate) struct CatalogScheduleKey {
 impl Default for CatalogScheduleKey {
     fn default() -> Self {
         Self {
-            priority: AssessmentPriority::BackgroundCatalog,
+            priority: BackgroundPriority::BackgroundCatalog,
             order_rank: usize::MAX,
             batch_group: String::new(),
         }
@@ -169,12 +169,12 @@ impl Default for CatalogScheduleKey {
 
 /// Order catalog items by descending `intelligence` (ECI), promoting the top
 /// [`FRONTIER_GLOBAL_LADDERS`] global ladders and top [`FRONTIER_US_LADDERS`] US-developer
-/// ladders into [`AssessmentPriority::CatalogFrontier`], and grouping all rungs of each ladder
+/// ladders into [`BackgroundPriority::CatalogFrontier`], and grouping all rungs of each ladder
 /// together so each ladder settles completely before moving to the next.
 pub(crate) fn prioritize_catalog_items<T>(
     items: Vec<T>,
     meta: impl Fn(&T) -> (&str, u32, &str),
-) -> Vec<(T, AssessmentPriority)> {
+) -> Vec<(T, BackgroundPriority)> {
     let mut ladders: std::collections::HashMap<String, (u32, bool, usize)> =
         std::collections::HashMap::new();
     for (index, item) in items.iter().enumerate() {
@@ -211,7 +211,7 @@ pub(crate) fn prioritize_catalog_items<T>(
         frontier_ladders.insert(group_id.clone());
     }
 
-    let mut keyed: Vec<(AssessmentPriority, std::cmp::Reverse<u32>, usize, usize, T)> = items
+    let mut keyed: Vec<(BackgroundPriority, std::cmp::Reverse<u32>, usize, usize, T)> = items
         .into_iter()
         .enumerate()
         .map(|(item_index, item)| {
@@ -221,9 +221,9 @@ pub(crate) fn prioritize_catalog_items<T>(
                     .get(group_id)
                     .expect("ladder metadata recorded for every item");
                 let priority = if frontier_ladders.contains(group_id) {
-                    AssessmentPriority::CatalogFrontier
+                    BackgroundPriority::CatalogFrontier
                 } else {
-                    AssessmentPriority::BackgroundCatalog
+                    BackgroundPriority::BackgroundCatalog
                 };
                 (priority, intelligence, first_seen)
             };
@@ -267,7 +267,7 @@ struct ScheduledWork {
 }
 
 /// Every model to assess in strict priority order: ready local models first
-/// (`CatalogFrontier`), then not-yet-installed Explore models ordered by descending ECI with top
+/// (`LocalModels`), then not-yet-installed Explore models ordered by descending ECI with top
 /// global and top-3 US ladders promoted into `CatalogFrontier`.
 fn model_candidates(
     local_models: Vec<LocalModel>,
@@ -290,7 +290,7 @@ fn model_candidates(
                     },
                     profile: ready.profile,
                     schedule: CatalogScheduleKey {
-                        priority: AssessmentPriority::CatalogFrontier,
+                        priority: BackgroundPriority::LocalModels,
                         order_rank,
                         batch_group: "__local__".to_owned(),
                     },
@@ -368,6 +368,34 @@ fn assessment_domain_entries(domain: &ModelAssessmentDomainSnapshot) -> &[ModelA
 }
 
 impl AssessmentPoolCurrent {
+    fn serving_state(
+        &self,
+        model_id: &ModelId,
+        configuration: &ModelServingConfiguration,
+    ) -> Option<&ModelAssessmentEntryState> {
+        let entry = assessment_domain_entries(&self.snapshot.models)
+            .iter()
+            .find(|entry| entry.subject.model_id() == model_id)?;
+        if self.revalidating.contains(&entry.subject) {
+            return None;
+        }
+        let work = self
+            .entry_keys
+            .get(&entry.subject)
+            .and_then(|key| self.works.get(key));
+        match work {
+            Some(work) => {
+                // Configuration changes are visible before the pool reconciles its entries.
+                // The bundle key includes the draft package, even for changes within one method.
+                (servable_model_bundle_key_for_bundle(&work.configuration.bundle)
+                    == servable_model_bundle_key_for_bundle(&configuration.bundle))
+                    .then_some(&entry.state)
+            }
+            None if matches!(entry.state, ModelAssessmentEntryState::Assessed { .. }) => None,
+            None => Some(&entry.state),
+        }
+    }
+
     fn retained_terminal_states(
         &self,
     ) -> std::collections::BTreeMap<
@@ -532,6 +560,7 @@ impl AssessmentPoolCurrent {
                 if let Some(next_key) = rekeyed.get(&*entry_key) {
                     *entry_key = next_key.clone();
                     entry.state = ModelAssessmentEntryState::Assessing;
+                    self.revalidating.remove(&entry.subject);
                 }
                 if let Some(outcome) = outcomes_by_key.get(&*entry_key)
                     && (matches!(entry.state, ModelAssessmentEntryState::Assessing)
@@ -709,10 +738,23 @@ struct AppliedAssessmentOutcome {
     dropped_models: Vec<(ModelId, DomainModelFailure)>,
 }
 
+/// Hydrates disk-cached enrichment decisions (`Reach::Local` drafter fit and Explore drafter
+/// withholding) into the in-memory enrichment map before [`ManagedModelAssessments`] builds its
+/// snapshot, preventing `Assessing` bounces on warm restarts.
+pub trait LocalEnrichmentHydrator: Send + Sync + 'static {
+    fn hydrate_cached_enrichment<'a>(
+        &'a self,
+        environment: &'a Arc<AssessmentEnvironment>,
+        local_model_ids: &'a [ModelId],
+        explore_model_ids: &'a [ModelId],
+    ) -> BoxFuture<'a, bool>;
+}
+
 pub struct ManagedModelAssessments {
     assessor: Arc<ModelAssessor>,
     explore: Arc<dyn ExploreCatalog>,
     local: Arc<dyn LocalModels>,
+    enrichment_hydrator: Option<Arc<dyn LocalEnrichmentHydrator>>,
     current: std::sync::RwLock<AssessmentPoolCurrent>,
     changes: tokio::sync::watch::Sender<u64>,
     active: Mutex<ActiveAssessments>,
@@ -750,14 +792,14 @@ impl HostDevice {
     }
 
     /// A share of the device for one attempt, where it is the host's cores: waits for any
-    /// measurement job or interactive `Prepare` tuning hold, and for background attempts also
-    /// yields while residency is loading or actively serving (resuming once vacant or genuinely
-    /// idle).
-    async fn share(&self, priority: AssessmentPriority) -> Option<DeviceShare> {
+    /// measurement job or interactive `Prepare` tuning hold, and for background attempts (proven
+    /// via an already-acquired [`BackgroundPermit`](assessor::BackgroundPermit)) also yields while
+    /// residency is loading or actively serving (resuming once vacant or genuinely idle).
+    pub(crate) async fn share(&self, admission: AssessmentAdmission<'_>) -> Option<DeviceShare> {
         match &self.device {
-            Some(device) => Some(match priority {
-                AssessmentPriority::Interactive => device.share_after_measurement().await,
-                _ => device.share_for_background_host().await,
+            Some(device) => Some(match admission {
+                AssessmentAdmission::Interactive => device.share_after_measurement().await,
+                AssessmentAdmission::Background(_) => device.share_for_background_host().await,
             }),
             None => None,
         }
@@ -901,6 +943,17 @@ impl ManagedModelAssessments {
         measurement: tokio::sync::watch::Receiver<MeasurementStatus>,
         host: HostDevice,
     ) -> Arc<Self> {
+        Self::start_with_hydrator(assessor, explore, local, measurement, host, None)
+    }
+
+    pub fn start_with_hydrator(
+        assessor: Arc<ModelAssessor>,
+        explore: Arc<dyn ExploreCatalog>,
+        local: Arc<dyn LocalModels>,
+        measurement: tokio::sync::watch::Receiver<MeasurementStatus>,
+        host: HostDevice,
+        enrichment_hydrator: Option<Arc<dyn LocalEnrichmentHydrator>>,
+    ) -> Arc<Self> {
         let (changes, _) = tokio::sync::watch::channel(0);
         let environment_id = assessor.environment().id.clone();
         let state = measurement.borrow().state.clone();
@@ -908,6 +961,7 @@ impl ManagedModelAssessments {
             assessor,
             explore,
             local,
+            enrichment_hydrator,
             current: std::sync::RwLock::new(AssessmentPoolCurrent {
                 snapshot: ModelAssessmentsSnapshot {
                     revision: 0,
@@ -1088,17 +1142,85 @@ impl ManagedModelAssessments {
             return Ok(());
         }
         let explore = self.explore.explore().await?;
-        let dropped = self
-            .current
-            .read()
-            .expect("assessment state lock poisoned")
-            .dropped_keys();
-        let targets = model_candidates(local.models, local.hidden, explore.models)
+        if let Some(hydrator) = &self.enrichment_hydrator {
+            let environment = self.assessor.environment();
+            let pending_local = local
+                .models
+                .iter()
+                .filter(|model| matches!(model.state, LocalModelState::Ready { .. }))
+                .filter(|model| {
+                    self.assessor.awaits_drafter_fit(&ModelAssessmentSubject {
+                        model_id: model.model_id.clone(),
+                    })
+                })
+                .map(|model| model.model_id.clone())
+                .collect::<Vec<_>>();
+            let pending_explore = explore
+                .models
+                .iter()
+                .filter(|model| {
+                    self.assessor
+                        .awaits_explore_drafter_fit(&ModelAssessmentSubject {
+                            model_id: model.id.clone(),
+                        })
+                })
+                .map(|model| model.id.clone())
+                .collect::<Vec<_>>();
+            if !pending_local.is_empty() || !pending_explore.is_empty() {
+                hydrator
+                    .hydrate_cached_enrichment(&environment, &pending_local, &pending_explore)
+                    .await;
+            }
+        }
+        let (dropped, retained) = {
+            let current = self
+                .current
+                .read()
+                .expect("assessment state lock poisoned");
+            (current.dropped_keys(), current.retained_terminal_states())
+        };
+        let mut targets = model_candidates(local.models, local.hidden, explore.models)
             .into_iter()
             .map(|candidate| self.target_entry(candidate, &dropped))
             .collect::<Vec<_>>();
+        let cache_lookups = targets
+            .iter()
+            .enumerate()
+            .filter_map(|(index, target)| {
+                if !matches!(target.entry.state, ModelAssessmentEntryState::Assessing) {
+                    return None;
+                }
+                if retained.contains_key(&(target.key.clone(), target.drafter_withheld_reason)) {
+                    return None;
+                }
+                let work = target.work.as_ref()?;
+                Some((index, work.key.0.clone()))
+            })
+            .collect::<Vec<_>>();
+        if !cache_lookups.is_empty() {
+            let models = Arc::clone(self.assessor.models());
+            let hydrated = magnitude_service_utils::blocking::run(move || {
+                cache_lookups
+                    .into_iter()
+                    .filter_map(|(index, evidence)| {
+                        let cached = models.read_model_assessment(&evidence)?;
+                        Some((index, cached))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await;
+            for (index, cached) in hydrated {
+                let target = &mut targets[index];
+                target.entry.state = assessed_state(
+                    &cached,
+                    target.drafter_withheld_reason,
+                    target.context_choice,
+                );
+            }
+        }
         let work = targets
             .iter()
+            .filter(|target| matches!(target.entry.state, ModelAssessmentEntryState::Assessing))
             .filter_map(|target| {
                 Some(ScheduledWork {
                     work: target.work.clone()?,
@@ -1193,10 +1315,11 @@ impl ManagedModelAssessments {
     async fn attempt(
         &self,
         item: AssessmentWork,
-        priority: AssessmentPriority,
+        priority: BackgroundPriority,
     ) -> Option<AssessmentOutcome> {
-        let _permit = self.assessor.acquire_background_permit(priority).await;
-        self.run_attempt(item, priority).await
+        let permit = self.assessor.acquire_background_permit(priority).await;
+        self.run_attempt(item, AssessmentAdmission::Background(&permit))
+            .await
     }
 
     /// Execute one assessment attempt (after admission / concurrency control), sharing the host's
@@ -1204,14 +1327,14 @@ impl ManagedModelAssessments {
     async fn run_attempt(
         &self,
         item: AssessmentWork,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Option<AssessmentOutcome> {
-        let _share = self.host.share(priority).await;
+        let _share = self.host.share(admission).await;
         let key = item.key.clone();
         Some(
             tokio::time::timeout(
                 MODEL_ASSESSMENT_TIMEOUT,
-                self.assessor.assess_with_priority(item, priority),
+                self.assessor.assess_with_admission(item, admission),
             )
             .await
             .unwrap_or_else(|_| {
@@ -1353,7 +1476,7 @@ impl ManagedModelAssessments {
                     return;
                 }
                 let is_final = batch_index + 1 == total_batches;
-                let batch_items: Vec<(AssessmentWork, AssessmentPriority)> = batch
+                let batch_items: Vec<(AssessmentWork, BackgroundPriority)> = batch
                     .iter()
                     .map(|(_, work, schedule)| (work.clone(), schedule.priority))
                     .collect();
@@ -1480,6 +1603,20 @@ impl ManagedModelAssessments {
             }
         }
     }
+
+    /// Read the verdict and its work identity together. A retained display verdict is never
+    /// returned as current serving evidence.
+    pub(crate) fn serving_state(
+        &self,
+        model_id: &ModelId,
+        configuration: &ModelServingConfiguration,
+    ) -> Result<Option<ModelAssessmentEntryState>, InventoryError> {
+        let current = self
+            .current
+            .read()
+            .map_err(|_| InventoryError::Internal("assessment state lock poisoned".to_owned()))?;
+        Ok(current.serving_state(model_id, configuration).cloned())
+    }
 }
 
 impl ModelAssessments for ManagedModelAssessments {
@@ -1570,30 +1707,34 @@ pub(crate) fn background_assessment_concurrency() -> usize {
 mod tests {
     use super::*;
     use magnitude_service_contracts::models::{
-        ModelAssessment, ModelPackageId, ModelServingConfiguration, ServableModelBundle,
+        ModelAssessment, ModelPackage, ModelPackageId, ModelServingConfiguration, ServableModelBundle,
     };
     use std::path::PathBuf;
+
+    fn test_package(model_id: &str) -> ModelPackage {
+        ModelPackage {
+            id: ModelPackageId(format!("package:{model_id}")),
+            source: magnitude_service_contracts::models::ModelPackageSource::Local {
+                path: PathBuf::from(format!("/test/{model_id}.gguf")),
+            },
+            files: Vec::new(),
+            relationships: Vec::new(),
+            properties: magnitude_service_contracts::models::ModelPackageProperties {
+                format: "gguf".to_owned(),
+                quantization: "f16".to_owned(),
+                quantization_name: "F16".to_owned(),
+                architecture: "test".to_owned(),
+                maximum_context_length: Some(8_192),
+                intrinsic_model_id: Some(model_id.to_owned()),
+                intrinsic_quality_id: None,
+            },
+        }
+    }
 
     fn test_configuration(model_id: &str) -> ModelServingConfiguration {
         ModelServingConfiguration {
             bundle: ServableModelBundle::Standalone {
-                package: magnitude_service_contracts::models::ModelPackage {
-                    id: ModelPackageId(format!("package:{model_id}")),
-                    source: magnitude_service_contracts::models::ModelPackageSource::Local {
-                        path: PathBuf::from(format!("/test/{model_id}.gguf")),
-                    },
-                    files: Vec::new(),
-                    relationships: Vec::new(),
-                    properties: magnitude_service_contracts::models::ModelPackageProperties {
-                        format: "gguf".to_owned(),
-                        quantization: "f16".to_owned(),
-                        quantization_name: "F16".to_owned(),
-                        architecture: "test".to_owned(),
-                        maximum_context_length: Some(8_192),
-                        intrinsic_model_id: Some(model_id.to_owned()),
-                        intrinsic_quality_id: None,
-                    },
-                },
+                package: test_package(model_id),
             },
             profile: magnitude_service_contracts::models::ServingProfile {
                 context_length: 8_192,
@@ -1636,27 +1777,41 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn attempts_share_the_host_cores_with_the_measurement_job() {
         let device = DeviceLock::default();
+        let scheduler = assessor::AssessmentScheduler::new(1, 1);
+        let permit = scheduler
+            .acquire_background(BackgroundPriority::BackgroundCatalog)
+            .await;
         let share = HostDevice::new(&device, true)
-            .share(AssessmentPriority::BackgroundCatalog)
+            .share(AssessmentAdmission::Background(&permit))
             .await;
         assert!(share.is_some());
         assert!(device.try_job().is_none());
         drop(share);
         let mut job = device.try_job().unwrap();
         let host = HostDevice::new(&device, true);
+        let wait_scheduler = Arc::clone(&scheduler);
         let waiting = tokio::spawn(async move {
-            host.share(AssessmentPriority::BackgroundCatalog).await.is_some()
+            let permit = wait_scheduler
+                .acquire_background(BackgroundPriority::BackgroundCatalog)
+                .await;
+            host.share(AssessmentAdmission::Background(&permit))
+                .await
+                .is_some()
         });
         tokio::select! {
             () = job.preempted() => panic!("an attempt preempted the job"),
             () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
         }
         assert!(!waiting.is_finished());
+        drop(permit);
         drop(job);
         assert!(waiting.await.unwrap());
+        let permit2 = scheduler
+            .acquire_background(BackgroundPriority::BackgroundCatalog)
+            .await;
         assert!(
             HostDevice::new(&device, false)
-                .share(AssessmentPriority::BackgroundCatalog)
+                .share(AssessmentAdmission::Background(&permit2))
                 .await
                 .is_none()
         );
@@ -1998,6 +2153,113 @@ mod tests {
             current.entry_keys.get(&subject),
             Some(&AssessmentWorkKey("new".to_owned()))
         );
+    }
+
+    #[test]
+    fn served_profile_ignores_previous_bundle_before_and_during_revalidation() {
+        use magnitude_service_contracts::models::{
+            DrafterVerdict, ModelAssessmentId, ModelPerformance, ProjectorVerdict,
+            SpeculativeDraftSource, SpeculativeMethod,
+        };
+
+        let mut current = assessment_pool_current();
+        let subject = assessment_subject("drafter-switch");
+        let id = subject.model_id();
+        let standalone = test_configuration("target");
+        let drafted = |name| ModelServingConfiguration {
+            bundle: ServableModelBundle::SpeculativeDecoding {
+                target: test_package("target"),
+                draft_source: SpeculativeDraftSource::Separate {
+                    draft: test_package(name),
+                },
+                method: SpeculativeMethod::DFlash2,
+            },
+            profile: standalone.profile.clone(),
+        };
+        let first_drafter = drafted("draft-a");
+        let second_drafter = drafted("draft-b");
+        let environment = candidates::hub_tests::cpu_environment();
+        let target = |configuration: &ModelServingConfiguration| {
+            let work = ModelAssessor::work_for(
+                &environment,
+                configuration.clone(),
+                configuration.profile.clone(),
+                ContextChoice::Auto,
+            );
+            AssessmentTarget {
+                entry: ModelAssessmentEntry {
+                    subject: subject.clone(),
+                    state: ModelAssessmentEntryState::Assessing,
+                },
+                key: work.key.clone(),
+                work: Some(work),
+                drafter_withheld_reason: None,
+                context_choice: ContextChoice::Auto,
+                schedule: CatalogScheduleKey::default(),
+            }
+        };
+        let standalone_target = target(&standalone);
+        let drafted_target = target(&first_drafter);
+        let first_fit = fits(&subject, ModelPerformance::Pending);
+        let mut drafted_refusal = first_fit.clone();
+        drafted_refusal.profile = ModelAssessment::DoesNotFit {
+            profile: first_drafter.profile.clone(),
+            shortfall: first_drafter.profile.clone(),
+            assessment_id: ModelAssessmentId("draft-does-not-fit".to_owned()),
+            memory: Vec::new(),
+            limiting_resource: "memory".to_owned(),
+            deficit_bytes: 1,
+            projector: ProjectorVerdict::None,
+            drafter: DrafterVerdict::Bound {
+                method: SpeculativeMethod::DFlash2,
+                memory_bytes: 2,
+            },
+            tight_fit_context: None,
+        };
+
+        let standalone_key = standalone_target.key.clone();
+        current.replace_models(1, &[standalone_target]);
+        current.apply_outcome(&AssessmentOutcome {
+            key: standalone_key,
+            result: Ok(first_fit),
+        });
+        assert!(matches!(
+            current.serving_state(id, &standalone),
+            Some(ModelAssessmentEntryState::Assessed { profiles, .. })
+                if matches!(profiles.as_slice(), [ModelAssessment::Fits { .. }])
+        ));
+        assert!(current.serving_state(id, &first_drafter).is_none());
+
+        let drafted_key = drafted_target.key.clone();
+        current.replace_models(2, &[drafted_target]);
+        assert!(matches!(
+            &assessment_domain_entries(&current.snapshot.models)[0].state,
+            ModelAssessmentEntryState::Assessed { .. }
+        ));
+        assert!(current.serving_state(id, &first_drafter).is_none());
+        current.apply_outcome(&AssessmentOutcome {
+            key: drafted_key,
+            result: Ok(drafted_refusal),
+        });
+        assert!(matches!(
+            current.serving_state(id, &first_drafter),
+            Some(ModelAssessmentEntryState::Assessed { profiles, .. })
+                if matches!(profiles.as_slice(), [ModelAssessment::DoesNotFit { .. }])
+        ));
+        assert!(current.serving_state(id, &standalone).is_none());
+        assert!(current.serving_state(id, &second_drafter).is_none());
+        let second_target = target(&second_drafter);
+        let second_key = second_target.key.clone();
+        current.replace_models(3, &[second_target]);
+        assert!(current.serving_state(id, &second_drafter).is_none());
+        current.apply_outcome(&AssessmentOutcome {
+            key: second_key,
+            result: Err(assessment_failure()),
+        });
+        assert!(matches!(
+            current.serving_state(id, &second_drafter),
+            Some(ModelAssessmentEntryState::Dropped)
+        ));
     }
 
     #[test]
@@ -2427,7 +2689,7 @@ mod tests {
             ],
         )
         .into_iter()
-        .map(|spec| (spec.subject, spec.profile))
+        .map(|spec| (spec.subject, spec.profile, spec.schedule.priority))
         .collect();
 
         assert_eq!(
@@ -2440,6 +2702,7 @@ mod tests {
                     ServingProfile {
                         context_length: 16_384,
                     },
+                    BackgroundPriority::LocalModels,
                 ),
                 (
                     ModelAssessmentSubject {
@@ -2448,9 +2711,11 @@ mod tests {
                     ServingProfile {
                         context_length: 32_768,
                     },
+                    BackgroundPriority::CatalogFrontier,
                 ),
             ]
         );
+        assert!(BackgroundPriority::LocalModels < BackgroundPriority::CatalogFrontier);
     }
 
     #[test]
@@ -2476,12 +2741,12 @@ mod tests {
 
         let frontier: Vec<&str> = ordered
             .iter()
-            .filter(|(_, p)| *p == AssessmentPriority::CatalogFrontier)
+            .filter(|(_, p)| *p == BackgroundPriority::CatalogFrontier)
             .map(|(item, _)| item.1)
             .collect();
         let background: Vec<&str> = ordered
             .iter()
-            .filter(|(_, p)| *p == AssessmentPriority::BackgroundCatalog)
+            .filter(|(_, p)| *p == BackgroundPriority::BackgroundCatalog)
             .map(|(item, _)| item.1)
             .collect();
 

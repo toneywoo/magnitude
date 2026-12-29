@@ -1,10 +1,11 @@
 import { Context, type Deferred, type Effect, type Option, type Ref, type Scope, type SubscriptionRef } from "effect"
 import type { SessionConfig } from "@magnitudedev/acn-protocol/schemas/transcript"
-import type { GenerationParams } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import type { GenerationParams, MaxToolCallsPerTurn } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import type { SessionId, StepId } from "@magnitudedev/acn-protocol/schemas/identifier"
 import type { ResponseTimings, ResponseUsage } from "@magnitudedev/acn-protocol/schemas/model-call"
 import type { ServingModelId } from "@magnitudedev/acn-protocol/schemas/serving-usage"
 import type { AgentModelCapabilities } from "./capabilities"
+import type { AgentPromptSettings } from "./prompt"
 
 /** A skill currently offered to the agent (live ambient; never persisted as an event). */
 export interface OfferedSkill {
@@ -81,3 +82,10 @@ export interface AgentSkills {
   readonly offered: Effect.Effect<ReadonlyArray<OfferedSkill>>
 }
 export const AgentSkills = Context.GenericTag<AgentSkills>("@magnitudedev/agent/AgentSkills")
+
+/** Live agent settings resolved from host configuration when each turn or step runs. */
+export interface AgentSettings {
+  readonly maxToolCallsPerTurn: Effect.Effect<MaxToolCallsPerTurn>
+  readonly prompt: Effect.Effect<AgentPromptSettings>
+}
+export const AgentSettings = Context.GenericTag<AgentSettings>("@magnitudedev/agent/AgentSettings")

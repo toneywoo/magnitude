@@ -12,7 +12,7 @@ import {
 } from "@magnitudedev/acn-protocol/schemas/attachments"
 import type { BlobId } from "@magnitudedev/acn-protocol/schemas/identifier"
 import { removeBlobs, writeBlobAtomically } from "./blobs"
-import { saveImage } from "./images"
+import { imageDimensions, isViewableImageMediaType, saveImage, viewableImageInfo } from "./images"
 import { cutText } from "./tools/output"
 import { resolvePath } from "./tools/paths"
 import { loadSkillSnapshot } from "./tools/skill"
@@ -237,12 +237,19 @@ export const materializeMessage = (input: {
                 mediaType: "text/plain",
                 name,
               })
-            case "raw_file":
+            case "raw_file": {
+              const dims = isViewableImageMediaType(upload.mediaType)
+                ? Option.getOrUndefined(viewableImageInfo(bytes))
+                : upload.mediaType.startsWith("image/")
+                ? Option.getOrUndefined(imageDimensions(bytes))
+                : undefined
               return yield* writeBlobAtomically(input.sessionDirectory, {
                 bytes,
                 mediaType: upload.mediaType,
                 name,
+                ...(dims !== undefined ? { width: dims.width, height: dims.height } : {}),
               })
+            }
           }
         }).pipe(
           Effect.catchTag("SystemError", "BadArgument", (error) =>

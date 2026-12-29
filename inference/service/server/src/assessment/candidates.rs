@@ -46,7 +46,8 @@ use magnitude_service_models::candidate_files::{
 use magnitude_service_models::developers::DeveloperEvidence;
 use magnitude_service_models::lineage::{CatalogLineage, CatalogLineageMatch};
 use magnitude_service_models::{
-    CachedModelAssessment, CachedModelPresentation, CatalogFingerprints, CustomModelEnrichment,
+    CachedCatalogFacts, CachedExploreDrafterFit, CachedLocalModelEnrichment, CachedModelAssessment,
+    CachedModelPresentation, CatalogFingerprints, CustomModelEnrichment,
     CustomModelEnrichmentResult, CustomModelFacts, DrafterContent, ManagedModelStore,
     ModelAcquisition, ModelDomainResolver, ModelShape, RecommendedVersions,
     ServableModelBundleKey, WeightSample, refresh_hugging_face_repository,
@@ -55,9 +56,9 @@ use magnitude_service_models::{
 use sha2::{Digest, Sha256};
 
 use super::assessor::{
-    AssessmentPriority, ModelAssessor, map_model_placement, map_model_residency,
-    model_assessment_with_tight_fit, performance_depths, preparation_error, tiers_for_choice,
-    tight_fit_from_execution,
+    AssessmentAdmission, BackgroundPriority, ModelAssessor, map_model_placement,
+    map_model_residency, model_assessment_with_tight_fit, performance_depths, preparation_error,
+    tiers_for_choice, tight_fit_from_execution,
 };
 use super::environment::AssessmentEnvironment;
 use super::inspection_progress::InspectionProgress;
@@ -76,6 +77,12 @@ const MAX_SEARCH_RECOMMENDATION_VERSIONS: usize = 8;
 const SEARCH_RECOMMENDATION_SOFT_BUDGET: std::time::Duration = std::time::Duration::from_secs(18);
 /// Versions the disk-cached repository search recommendation format.
 const SEARCH_RECOMMENDATION_CACHE_VERSION: &str = "search-recommendation.v1";
+/// Versions the disk-cached release-catalog representative fingerprint table.
+const CATALOG_FACTS_CACHE_VERSION: &str = "catalog-facts.v1";
+/// Versions the disk-cached local (`Reach::Local`) enrichment result format.
+const LOCAL_ENRICHMENT_CACHE_VERSION: &str = "local-enrichment.v1";
+/// Versions the disk-cached Explore model drafter-withholding decision format.
+const EXPLORE_DRAFTER_FIT_CACHE_VERSION: &str = "explore-drafter-fit.v1";
 const MAX_LOCAL_SCAN_DEPTH: usize = 2;
 /// Drafters "in this folder" are the folder's own files, never a subfolder's.
 const DRAFTER_SCAN_DEPTH: usize = 1;
@@ -739,13 +746,19 @@ impl CandidateEnrichment {
     }
 
     /// Note that computing local drafter fit for `(model_id, target_id, context_choice)` failed,
-    /// so assessment proceeds instead of waiting indefinitely.
+    /// so assessment proceeds instead of waiting indefinitely. Only `Reach::Local` failures may
+    /// record a local-fit failure; a `Reach::Hub` failure (offline / HF rate-limit) must never
+    /// contaminate local fit state.
     fn record_local_fit_failed(
         &self,
+        reach: Reach,
         model_id: ModelId,
         target_id: String,
         context_choice: ContextChoice,
     ) -> bool {
+        if reach != Reach::Local {
+            return false;
+        }
         let mut failed = self
             .failed_local_fits
             .write()
@@ -912,6 +925,7 @@ impl CustomModelEnrichment for CandidateEnrichment {
 pub struct ManagedModelCandidates {
     assessor: Arc<ModelAssessor>,
     lineage: Arc<CatalogLineage>,
+    catalog_digest: String,
     architectures: RecognizedArchitectures,
     local: Arc<dyn LocalModels>,
     catalog_facts: tokio::sync::OnceCell<CatalogFacts>,
@@ -921,6 +935,24 @@ pub struct ManagedModelCandidates {
     weight_samples: std::sync::RwLock<super::BoundedMap<String, Option<WeightSample>>>,
     enrichment_tasks: std::sync::Mutex<Vec<magnitude_service_utils::owner::Owner>>,
     host: super::HostDevice,
+}
+
+fn compute_catalog_digest(assessor: &ModelAssessor, lineage: &CatalogLineage) -> String {
+    let mut hasher = Sha256::new();
+    for (file_sha, header_digest) in assessor.release_catalog().file_header_digests() {
+        hasher.update(file_sha.as_bytes());
+        hasher.update(b"=");
+        hasher.update(header_digest.as_bytes());
+        hasher.update(b"\n");
+    }
+    for model in &lineage.catalog().models {
+        hasher.update(model.model_id.as_str().as_bytes());
+        hasher.update(b"\0");
+        let bundle_key = servable_model_bundle_key_for_bundle(&model.configuration.bundle);
+        hasher.update(bundle_key.0.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 /// The engine's recognized architectures, which search and file classification use.
@@ -939,9 +971,11 @@ impl ManagedModelCandidates {
         local: Arc<dyn LocalModels>,
         host: super::HostDevice,
     ) -> Arc<Self> {
+        let catalog_digest = compute_catalog_digest(&assessor, &lineage);
         Arc::new(Self {
             assessor,
             lineage,
+            catalog_digest,
             architectures,
             local,
             catalog_facts: tokio::sync::OnceCell::new(),
@@ -1101,11 +1135,27 @@ impl ManagedModelCandidates {
     /// with it, so the model is served plain, and loads when it fits plain or is refused with its
     /// own shortfall. Runtime adaptive draft control decides whether drafting pays off on real
     /// traffic.
+    fn explore_drafter_fit_evidence(
+        &self,
+        environment_id: &AssessmentEnvironmentId,
+        model_id: &ModelId,
+        context_choice: ContextChoice,
+    ) -> String {
+        serde_json::to_string(&(
+            EXPLORE_DRAFTER_FIT_CACHE_VERSION,
+            &environment_id.0,
+            model_id.as_str(),
+            context_choice,
+            &self.catalog_digest,
+        ))
+        .expect("explore drafter fit cache evidence is serializable")
+    }
+
     fn explore_drafter_withheld_in<'a>(
         &'a self,
         environment: &'a Arc<AssessmentEnvironment>,
         model_id: &'a ModelId,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'a>,
     ) -> BoxFuture<'a, Result<Option<DrafterWithheldReason>, InventoryError>> {
         Box::pin(async move {
             let matched = self
@@ -1113,31 +1163,49 @@ impl ManagedModelCandidates {
                 .variant(model_id)
                 .ok_or_else(|| InventoryError::NotFound(model_id.as_str().to_owned()))?;
             let bundle = &matched.model.configuration.bundle;
-            let (target, drafter) = self.catalog_bundle_materials(bundle).await?;
             let context_choice = self.assessor.model_context_choice(model_id);
+            let evidence =
+                self.explore_drafter_fit_evidence(&environment.id, model_id, context_choice);
+            {
+                let models = Arc::clone(self.models());
+                let key = evidence.clone();
+                if let Some(cached) =
+                    magnitude_service_utils::blocking::run(move || {
+                        models.read_explore_drafter_fit(&key)
+                    })
+                    .await
+                {
+                    return Ok(cached.withheld_reason);
+                }
+            }
+            let (target, drafter) = self.catalog_bundle_materials(bundle).await?;
             let withheld = match bundle {
                 ServableModelBundle::SpeculativeDecoding { method, .. } => {
                     let drafted = self
-                        .assess_in_with_context_priority(
+                        .assess_in_with_context_admission(
                             environment,
                             &target,
                             drafter.as_ref(),
                             engine_method(method),
                             context_choice,
-                            priority,
+                            admission,
                         )
                         .await?;
                     let verdict = verdict_of(&drafted.profile);
-                    if !is_bound(&verdict) {
-                        None
-                    } else if !fits(&drafted.profile) {
-                        Some(DrafterWithheldReason::DoesNotFit)
-                    } else {
-                        None
-                    }
+                    drafter_fit_withheld(&verdict, None, &drafted.profile)
                 }
                 ServableModelBundle::Standalone { .. } => None,
             };
+            {
+                let models = Arc::clone(self.models());
+                let fit = CachedExploreDrafterFit {
+                    withheld_reason: withheld,
+                };
+                magnitude_service_utils::blocking::run(move || {
+                    models.write_explore_drafter_fit(&evidence, &fit);
+                })
+                .await;
+            }
             Ok(withheld)
         })
     }
@@ -1149,11 +1217,15 @@ impl ManagedModelCandidates {
     ) -> BoxFuture<'a, Result<bool, InventoryError>> {
         Box::pin(async move {
             let environment = self.assessor.environment();
+            let permit = self
+                .assessor
+                .acquire_background_permit(BackgroundPriority::CatalogFrontier)
+                .await;
             Ok(self
                 .explore_drafter_withheld_in(
                     &environment,
                     model_id,
-                    AssessmentPriority::CatalogFrontier,
+                    AssessmentAdmission::Background(&permit),
                 )
                 .await?
                 .is_some())
@@ -1168,13 +1240,178 @@ impl ManagedModelCandidates {
         reach: Reach,
     ) -> Result<CustomModelEnrichmentResult, InventoryError> {
         let environment = self.assessor.environment();
+        let permit = self
+            .assessor
+            .acquire_background_permit(BackgroundPriority::BackgroundCatalog)
+            .await;
         self.enrich_model_in(
             &environment,
             model_id,
             reach,
-            AssessmentPriority::BackgroundCatalog,
+            AssessmentAdmission::Background(&permit),
         )
         .await
+    }
+
+    async fn local_enrichment_evidence(
+        &self,
+        environment: &AssessmentEnvironment,
+        model_id: &ModelId,
+        target: &DrafterTarget,
+        context_choice: ContextChoice,
+        chosen_drafter: Option<&DrafterReference>,
+    ) -> String {
+        let snapshot_digest = target.snapshot.as_ref().map(|snapshot| {
+            let mut files = snapshot
+                .gguf_files
+                .iter()
+                .map(|file| {
+                    (
+                        path_string(&file.path),
+                        file.size_bytes,
+                        sha256_of(file).map(str::to_owned),
+                    )
+                })
+                .collect::<Vec<_>>();
+            files.sort();
+            (
+                snapshot.repository.clone(),
+                snapshot.commit.clone(),
+                snapshot.license.clone(),
+                files,
+            )
+        });
+        let downloaded_from_digest = target.downloaded_from.as_ref().map(|snapshot| {
+            let mut files = snapshot
+                .gguf_files
+                .iter()
+                .map(|file| {
+                    let cached_classification = self
+                        .models()
+                        .cached_hugging_face_classification(
+                            &snapshot.repository,
+                            &snapshot.commit,
+                            file,
+                            &self.architectures,
+                        )
+                        .map(|(digest, _)| digest);
+                    (
+                        path_string(&file.path),
+                        file.size_bytes,
+                        sha256_of(file).map(str::to_owned),
+                        cached_classification,
+                    )
+                })
+                .collect::<Vec<_>>();
+            files.sort();
+            (
+                snapshot.repository.clone(),
+                snapshot.commit.clone(),
+                snapshot.license.clone(),
+                files,
+            )
+        });
+        let folder_inputs = target
+            .folders
+            .iter()
+            .map(|folder| (folder.path.clone(), folder.prefix.clone()))
+            .collect::<Vec<_>>();
+        let chosen_local_path = chosen_drafter.and_then(|reference| match reference {
+            DrafterReference::Local { path } => Some(path.clone()),
+            _ => None,
+        });
+        let (folders_digest, chosen_file_digest) = if folder_inputs.is_empty()
+            && chosen_local_path.is_none()
+        {
+            (Vec::new(), None)
+        } else {
+            magnitude_service_utils::blocking::run(move || {
+                let folders = folder_inputs
+                    .into_iter()
+                    .map(|(path, prefix)| {
+                        let entries = local_enrichment_folder_entries(&path, prefix.as_deref());
+                        (path_string(&path), prefix, entries)
+                    })
+                    .collect::<Vec<_>>();
+                let chosen_file = chosen_local_path.map(|path| {
+                    let meta = std::fs::metadata(&path).ok().map(|meta| {
+                        let modified = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| (d.as_secs(), d.subsec_nanos()));
+                        (meta.len(), modified)
+                    });
+                    (path_string(&path), meta)
+                });
+                (folders, chosen_file)
+            })
+            .await
+        };
+        let installed_digest = self.models().installed_packages_digest();
+        serde_json::to_string(&(
+            LOCAL_ENRICHMENT_CACHE_VERSION,
+            &environment.id.0,
+            model_id.as_str(),
+            &target.material.identity,
+            target.catalog.as_ref().map(ModelId::as_str),
+            &target.repository,
+            target.primary.as_ref().map(|p| path_string(p)),
+            &target.lineage,
+            snapshot_digest,
+            downloaded_from_digest,
+            folders_digest,
+            context_choice,
+            chosen_drafter,
+            chosen_file_digest,
+            installed_digest,
+            &self.catalog_digest,
+        ))
+        .expect("local enrichment cache evidence is serializable")
+    }
+
+    fn collect_drafter_contents(
+        &self,
+        result: &CustomModelEnrichmentResult,
+    ) -> Vec<(DrafterReference, DrafterContent)> {
+        let mut seen = BTreeSet::new();
+        let mut contents = Vec::new();
+        for reference in result
+            .drafters
+            .iter()
+            .map(|candidate| &candidate.reference)
+            .chain(
+                result
+                    .curated_drafters
+                    .iter()
+                    .map(|(reference, _)| reference),
+            )
+            .chain(result.chosen.iter().map(|candidate| &candidate.reference))
+        {
+            let key = reference_key(reference);
+            if seen.insert(key)
+                && let Some(content) = self.enrichment.drafter_content(reference)
+            {
+                contents.push((reference.clone(), content));
+            }
+        }
+        contents
+    }
+
+    async fn read_cached_local_enrichment(
+        &self,
+        environment: &AssessmentEnvironment,
+        model_id: &ModelId,
+        context_choice: ContextChoice,
+    ) -> Option<CachedLocalModelEnrichment> {
+        let target = self.model_target(model_id, Reach::Local).await.ok()?;
+        let chosen = self.chosen_drafter(model_id).await;
+        let evidence = self
+            .local_enrichment_evidence(environment, model_id, &target, context_choice, chosen.as_ref())
+            .await;
+        let models = Arc::clone(self.models());
+        magnitude_service_utils::blocking::run(move || models.read_local_model_enrichment(&evidence))
+            .await
     }
 
     /// A local model's lineage hint and recommended drafter, assessed consistently in
@@ -1184,17 +1421,46 @@ impl ManagedModelCandidates {
         environment: &Arc<AssessmentEnvironment>,
         model_id: &ModelId,
         reach: Reach,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Result<CustomModelEnrichmentResult, InventoryError> {
         let target = self.model_target(model_id, reach).await?;
+        let context_choice = self.assessor.model_context_choice(model_id);
+        let chosen_ref = self.chosen_drafter(model_id).await;
+        let local_cache_evidence = if reach == Reach::Local {
+            let evidence = self
+                .local_enrichment_evidence(
+                    environment,
+                    model_id,
+                    &target,
+                    context_choice,
+                    chosen_ref.as_ref(),
+                )
+                .await;
+            let models = Arc::clone(self.models());
+            let key = evidence.clone();
+            if let Some(cached) =
+                magnitude_service_utils::blocking::run(move || {
+                    models.read_local_model_enrichment(&key)
+                })
+                .await
+            {
+                for (reference, content) in cached.drafter_contents {
+                    self.enrichment.record_drafter_content(&reference, content);
+                }
+                return Ok(cached.result);
+            }
+            Some(evidence)
+        } else {
+            None
+        };
         let plain = self
-            .assess_in_with_context_priority(
+            .assess_in_with_context_admission(
                 environment,
                 &target.material,
                 None,
                 ModelMethod::Auto,
                 ContextChoice::Auto,
-                priority,
+                admission,
             )
             .await?;
         let matches = self
@@ -1222,7 +1488,6 @@ impl ManagedModelCandidates {
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.license.clone());
-        let context_choice = self.assessor.model_context_choice(model_id);
         let all_candidates = self
             .drafter_list_in(
                 environment,
@@ -1231,7 +1496,7 @@ impl ManagedModelCandidates {
                 None,
                 false,
                 &InspectionProgress::silent(),
-                priority,
+                admission,
             )
             .await?
             .candidates;
@@ -1240,18 +1505,19 @@ impl ManagedModelCandidates {
                 all_candidates
                     .iter()
                     .filter(|candidate| {
-                        matches!(
-                            candidate.category,
-                            DrafterCategory::NextToModel
-                                | DrafterCategory::CuratedDrafter
-                                | DrafterCategory::BuiltIn
-                        )
+                        known_to_work(candidate)
+                            && matches!(
+                                candidate.category,
+                                DrafterCategory::NextToModel
+                                    | DrafterCategory::CuratedDrafter
+                                    | DrafterCategory::BuiltIn
+                            )
                     })
                     .find_map(|candidate| candidate.withheld_reason)
             })
             .flatten();
         let drafters = automatic(all_candidates.clone());
-        let chosen = match self.chosen_drafter(model_id).await {
+        let chosen = match chosen_ref {
             Some(reference) => {
                 if reach == Reach::Hub {
                     self.learn_drafter_content(&reference).await;
@@ -1271,21 +1537,33 @@ impl ManagedModelCandidates {
                         context_choice,
                         &reference,
                         &drafters,
-                        priority,
+                        admission,
                     )
                     .await
                 }
             }
             None => None,
         };
-        Ok(CustomModelEnrichmentResult {
+        let result = CustomModelEnrichmentResult {
             variant_of,
             drafters,
             curated_drafters,
             chosen,
             drafter_withheld_reason,
             license,
-        })
+        };
+        if let Some(evidence) = local_cache_evidence {
+            let cached = CachedLocalModelEnrichment {
+                drafter_contents: self.collect_drafter_contents(&result),
+                result: result.clone(),
+            };
+            let models = Arc::clone(self.models());
+            magnitude_service_utils::blocking::run(move || {
+                models.write_local_model_enrichment(&evidence, &cached);
+            })
+            .await;
+        }
+        Ok(result)
     }
 
     /// The engine's verdict on a drafter file the model's configuration chooses, when automatic
@@ -1299,7 +1577,7 @@ impl ManagedModelCandidates {
         context_choice: ContextChoice,
         reference: &DrafterReference,
         listed: &[DrafterCandidate],
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Option<DrafterCandidate> {
         if listed.iter().any(|candidate| candidate.reference == *reference) {
             return None;
@@ -1319,7 +1597,7 @@ impl ManagedModelCandidates {
             context_choice,
             &target.lineage,
             &input,
-            priority,
+            admission,
         )
         .await
         .map_err(|error| tracing::warn!(%error, "the chosen drafter could not be checked"))
@@ -1347,10 +1625,6 @@ impl ManagedModelCandidates {
             .enrichment_tasks
             .lock()
             .expect("enrichment tasks lock poisoned");
-        let warmed = Arc::clone(self);
-        tasks.push(magnitude_service_utils::owner::spawn("the catalog's facts", async move {
-            warmed.catalog_facts().await;
-        }));
         resolver.set_custom_model_enrichment(self.enrichment.clone());
         let _ = self.resolver.set(Arc::clone(&resolver));
         let explore_fits = Arc::clone(self);
@@ -1419,7 +1693,7 @@ impl ManagedModelCandidates {
                 environment,
                 model_id,
                 Reach::Local,
-                AssessmentPriority::Interactive,
+                AssessmentAdmission::Interactive,
             )
             .await?;
         if self.enrichment.record_measured_refresh(
@@ -1458,7 +1732,7 @@ impl ManagedModelCandidates {
                     &environment,
                     model_id,
                     Reach::Local,
-                    AssessmentPriority::Interactive,
+                    AssessmentAdmission::Interactive,
                 ))
                 .await
                 {
@@ -1477,6 +1751,7 @@ impl ManagedModelCandidates {
                     }
                     Err(error) => {
                         if self.enrichment.record_local_fit_failed(
+                            Reach::Local,
                             model_id.clone(),
                             target_id,
                             context_choice,
@@ -1497,7 +1772,7 @@ impl ManagedModelCandidates {
                     .explore_drafter_withheld_in(
                         &environment,
                         model_id,
-                        AssessmentPriority::Interactive,
+                        AssessmentAdmission::Interactive,
                     )
                     .await?;
                 if self.enrichment.record_explore_drafter_withheld(
@@ -1510,6 +1785,120 @@ impl ManagedModelCandidates {
                 }
             }
             Ok(())
+        })
+    }
+}
+
+impl super::LocalEnrichmentHydrator for ManagedModelCandidates {
+    fn hydrate_cached_enrichment<'a>(
+        &'a self,
+        environment: &'a Arc<AssessmentEnvironment>,
+        local_model_ids: &'a [ModelId],
+        explore_model_ids: &'a [ModelId],
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let mut changed = false;
+            let env_id = &environment.id;
+            let measured = !matches!(
+                environment.setup.measurements,
+                magnitude_engine::assessment::Measurements::Pending(_)
+            );
+            if !explore_model_ids.is_empty() {
+                let lookups = explore_model_ids
+                    .iter()
+                    .filter_map(|model_id| {
+                        let context_choice = self.assessor.model_context_choice(model_id);
+                        if self
+                            .enrichment
+                            .has_explore_drafter_fit(model_id, env_id, context_choice)
+                        {
+                            return None;
+                        }
+                        let evidence =
+                            self.explore_drafter_fit_evidence(env_id, model_id, context_choice);
+                        Some((model_id.clone(), context_choice, evidence))
+                    })
+                    .collect::<Vec<_>>();
+                if !lookups.is_empty() {
+                    let models = Arc::clone(self.models());
+                    let hydrated = magnitude_service_utils::blocking::run(move || {
+                        lookups
+                            .into_iter()
+                            .filter_map(|(model_id, context_choice, evidence)| {
+                                let cached = models.read_explore_drafter_fit(&evidence)?;
+                                Some((model_id, context_choice, cached.withheld_reason))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                    for (model_id, context_choice, withheld) in hydrated {
+                        if self.enrichment.record_explore_drafter_withheld(
+                            model_id,
+                            env_id.clone(),
+                            context_choice,
+                            withheld,
+                        ) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !local_model_ids.is_empty()
+                && let Some(resolver) = self.resolver.get()
+                && let Ok(revision) = resolver.custom_model_inputs_revision()
+            {
+                let concurrency = self.assessor.background_concurrency().max(2);
+                let mut stream = futures_util::stream::iter(local_model_ids.iter().cloned())
+                    .map(|model_id| async move {
+                        let configuration = self
+                            .assessor
+                            .configuration_for(&ModelAssessmentSubject {
+                                model_id: model_id.clone(),
+                            })
+                            .ok()?;
+                        let target_id = bundle_target(&configuration.bundle).id.0.clone();
+                        let context_choice = self.assessor.model_context_choice(&model_id);
+                        let key = (model_id.clone(), target_id);
+                        if self.enrichment.is_current_in(
+                            &key,
+                            revision,
+                            env_id,
+                            context_choice,
+                            measured,
+                            Reach::Local,
+                        ) {
+                            return None;
+                        }
+                        let cached = self
+                            .read_cached_local_enrichment(environment, &model_id, context_choice)
+                            .await?;
+                        Some((key, context_choice, cached))
+                    })
+                    .buffer_unordered(concurrency);
+                while let Some(item) = stream.next().await {
+                    let Some((key, context_choice, cached)) = item else {
+                        continue;
+                    };
+                    for (reference, content) in cached.drafter_contents {
+                        self.enrichment.record_drafter_content(&reference, content);
+                    }
+                    if self.enrichment.record_in(
+                        key,
+                        revision,
+                        env_id.clone(),
+                        context_choice,
+                        measured,
+                        Reach::Local,
+                        cached.result,
+                    ) {
+                        changed = true;
+                    }
+                }
+            }
+            if changed && let Some(resolver) = self.resolver.get() {
+                resolver.custom_model_enrichment_changed();
+            }
+            changed
         })
     }
 }
@@ -1622,38 +2011,68 @@ impl ManagedModelCandidates {
                 })
                 .collect::<Vec<_>>();
             pending.sort_by_key(|(known, _)| *known);
-            for (_, key) in pending {
+            let priority = match reach {
+                Reach::Local => BackgroundPriority::LocalModels,
+                Reach::Hub => BackgroundPriority::BackgroundCatalog,
+            };
+            let concurrency = match reach {
+                Reach::Local => self.assessor.background_concurrency(),
+                Reach::Hub => 1,
+            };
+            let runnable = pending
+                .into_iter()
+                .filter_map(|(_, key)| {
+                    let context_choice = self.assessor.model_context_choice(&key.0);
+                    if enrichment.is_current_in(
+                        &key,
+                        revision,
+                        &env_id,
+                        context_choice,
+                        measured,
+                        reach,
+                    ) || failed
+                        .get(&key)
+                        .is_some_and(|entry| entry.cooling_down(revision, &env_id))
+                    {
+                        return None;
+                    }
+                    Some((key, context_choice))
+                })
+                .collect::<Vec<_>>();
+            let env_ref = &environment;
+            let env_id_ref = &env_id;
+            let mut results = futures_util::stream::iter(runnable)
+                .map(|(key, context_choice)| async move {
+                    if resolver.custom_model_inputs_revision().ok() != Some(revision)
+                        || self.assessor.environment().id != *env_id_ref
+                    {
+                        return None;
+                    }
+                    let permit = self.assessor.acquire_background_permit(priority).await;
+                    if resolver.custom_model_inputs_revision().ok() != Some(revision)
+                        || self.assessor.environment().id != *env_id_ref
+                    {
+                        return None;
+                    }
+                    let result = self
+                        .enrich_model_in(
+                            env_ref,
+                            &key.0,
+                            reach,
+                            AssessmentAdmission::Background(&permit),
+                        )
+                        .await;
+                    Some((key, context_choice, result))
+                })
+                .buffer_unordered(concurrency);
+            while let Some(item) = results.next().await {
                 if resolver.custom_model_inputs_revision().ok() != Some(revision)
                     || self.assessor.environment().id != env_id
                 {
                     break;
                 }
-                let context_choice = self.assessor.model_context_choice(&key.0);
-                if enrichment.is_current_in(
-                    &key,
-                    revision,
-                    &env_id,
-                    context_choice,
-                    measured,
-                    reach,
-                ) || failed
-                    .get(&key)
-                    .is_some_and(|entry| entry.cooling_down(revision, &env_id))
-                {
-                    continue;
-                }
-                let result = {
-                    let _permit = self
-                        .assessor
-                        .acquire_background_permit(AssessmentPriority::BackgroundCatalog)
-                        .await;
-                    self.enrich_model_in(
-                        &environment,
-                        &key.0,
-                        reach,
-                        AssessmentPriority::BackgroundCatalog,
-                    )
-                    .await
+                let Some((key, context_choice, result)) = item else {
+                    break;
                 };
                 match result {
                     Ok(result) => {
@@ -1673,6 +2092,7 @@ impl ManagedModelCandidates {
                     Err(error) => {
                         tracing::warn!(model.id = %key.0.as_str(), ?reach, %error, "custom model enrichment failed");
                         if enrichment.record_local_fit_failed(
+                            reach,
                             key.0.clone(),
                             key.1.clone(),
                             context_choice,
@@ -1793,9 +2213,13 @@ impl ManagedModelCandidates {
             let concurrency = self.assessor.background_concurrency();
             let mut results = futures_util::stream::iter(pending)
                 .map(|(model_id, context_choice, priority)| async move {
-                    let _permit = self.assessor.acquire_background_permit(priority).await;
+                    let permit = self.assessor.acquire_background_permit(priority).await;
                     let result = self
-                        .explore_drafter_withheld_in(environment, &model_id, priority)
+                        .explore_drafter_withheld_in(
+                            environment,
+                            &model_id,
+                            AssessmentAdmission::Background(&permit),
+                        )
                         .await;
                     (model_id, context_choice, result)
                 })
@@ -1963,7 +2387,7 @@ impl ManagedModelCandidates {
     }
 
     /// Assess exact header material in `environment` at `context_choice` with
-    /// [`AssessmentPriority::Interactive`].
+    /// [`AssessmentAdmission::Interactive`].
     fn assess_in_with_context<'a>(
         &'a self,
         environment: &'a Arc<AssessmentEnvironment>,
@@ -1972,24 +2396,24 @@ impl ManagedModelCandidates {
         method: ModelMethod,
         context_choice: ContextChoice,
     ) -> BoxFuture<'a, Result<CachedModelAssessment, InventoryError>> {
-        self.assess_in_with_context_priority(
+        self.assess_in_with_context_admission(
             environment,
             target,
             drafter,
             method,
             context_choice,
-            AssessmentPriority::Interactive,
+            AssessmentAdmission::Interactive,
         )
     }
 
-    fn assess_in_with_context_priority<'a>(
+    fn assess_in_with_context_admission<'a>(
         &'a self,
         environment: &'a Arc<AssessmentEnvironment>,
         target: &'a TargetMaterial,
         drafter: Option<&'a DrafterMaterial>,
         method: ModelMethod,
         context_choice: ContextChoice,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'a>,
     ) -> BoxFuture<'a, Result<CachedModelAssessment, InventoryError>> {
         self.assess_in_with_context_cancellable(
             environment,
@@ -1997,7 +2421,7 @@ impl ManagedModelCandidates {
             drafter,
             method,
             context_choice,
-            priority,
+            admission,
             None,
         )
     }
@@ -2009,7 +2433,7 @@ impl ManagedModelCandidates {
         drafter: Option<&'a DrafterMaterial>,
         method: ModelMethod,
         context_choice: ContextChoice,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'a>,
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> BoxFuture<'a, Result<CachedModelAssessment, InventoryError>> {
         Box::pin(async move {
@@ -2035,6 +2459,24 @@ impl ManagedModelCandidates {
             if let Some(cached) = self.read_cached_assessment(&evidence).await {
                 return Ok(cached);
             }
+            // Acquire the host CPU share before the per-evidence gate (matching
+            // `ManagedModelAssessments::run_attempt` -> `ModelAssessor::work_gates`).
+            // Non-interactive callers (carrying a `BackgroundPermit` from `L0'`) yield to active
+            // residency loads/serving inside `DeviceLock::share_for_background_host`; holding
+            // `self.gates` across that wait deadlocks an interactive load (`EngineResidency::load`
+            // -> `refresh_auto_target_if_measured` -> `settle_model_enrichment`) that holds
+            // residency's `DeviceShare` and awaits the same evidence gate.
+            let _share = self.host.share(admission).await;
+            if is_cancelled() {
+                return Err(InventoryError::ModelOperation {
+                    code: "assessment_cancelled".to_owned(),
+                    message: "model assessment cancelled".to_owned(),
+                    retryable: true,
+                });
+            }
+            if let Some(cached) = self.read_cached_assessment(&evidence).await {
+                return Ok(cached);
+            }
             let _admitted = self.gates.lock(evidence.clone()).await;
             if is_cancelled() {
                 return Err(InventoryError::ModelOperation {
@@ -2046,14 +2488,13 @@ impl ManagedModelCandidates {
             if let Some(cached) = self.read_cached_assessment(&evidence).await {
                 return Ok(cached);
             }
-            let _share = self.host.share(priority).await;
             let (prepared, fallback_context) = self
                 .prepare_material_cancellable(
                     environment,
                     target,
                     drafter,
                     method,
-                    priority,
+                    admission,
                     cancelled.as_ref(),
                 )
                 .await?;
@@ -2102,8 +2543,8 @@ impl ManagedModelCandidates {
                 )))
             };
             let finish_boxed = match cancelled.as_ref() {
-                Some(flag) => Box::pin(self.assessor.run_preparation_cancellable_with_priority(
-                    priority,
+                Some(flag) => Box::pin(self.assessor.run_preparation_cancellable_with_admission(
+                    admission,
                     flag,
                     finish_work,
                 ))
@@ -2116,7 +2557,7 @@ impl ManagedModelCandidates {
                 .map_err(preparation_error)?,
                 None => Box::pin(
                     self.assessor
-                        .run_preparation_with_priority(priority, finish_work),
+                        .run_preparation_with_admission(admission, finish_work),
                 )
                 .await
                 .map_err(preparation_error)?,
@@ -2149,9 +2590,9 @@ impl ManagedModelCandidates {
         target: &TargetMaterial,
         drafter: Option<&DrafterMaterial>,
         method: ModelMethod,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Result<(Arc<PreparedModelAssessment>, u32), InventoryError> {
-        self.prepare_material_cancellable(environment, target, drafter, method, priority, None)
+        self.prepare_material_cancellable(environment, target, drafter, method, admission, None)
             .await
     }
 
@@ -2161,14 +2602,14 @@ impl ManagedModelCandidates {
         target: &TargetMaterial,
         drafter: Option<&DrafterMaterial>,
         method: ModelMethod,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
         cancelled: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<(Arc<PreparedModelAssessment>, u32), InventoryError> {
         if let Some(bundle) = bundle_for_assessment(target, drafter, method) {
-            let prepared = Box::pin(self.assessor.prepare_bundle_cached_with_priority(
+            let prepared = Box::pin(self.assessor.prepare_bundle_cached_with_admission(
                 environment,
                 bundle,
-                priority,
+                admission,
             ))
             .await
             .map_err(|failure| InventoryError::ModelOperation {
@@ -2192,7 +2633,7 @@ impl ManagedModelCandidates {
             let (prepared, fallback_context) = match cancelled {
                 Some(flag) => self
                     .assessor
-                    .run_preparation_cancellable_with_priority(priority, flag, work)
+                    .run_preparation_cancellable_with_admission(admission, flag, work)
                     .await
                     .ok_or_else(|| InventoryError::ModelOperation {
                         code: "assessment_cancelled".to_owned(),
@@ -2201,7 +2642,7 @@ impl ManagedModelCandidates {
                     })??,
                 None => {
                     self.assessor
-                        .run_preparation_with_priority(priority, work)
+                        .run_preparation_with_admission(admission, work)
                         .await?
                 }
             };
@@ -2215,7 +2656,7 @@ impl ManagedModelCandidates {
         model_id: &ModelId,
         target: &DrafterTarget,
     ) -> Result<Option<(SpeculativeMethod, Vec<ContextRungAssessment>)>, InventoryError> {
-        let priority = AssessmentPriority::Interactive;
+        let admission = AssessmentAdmission::Interactive;
         // When Auto has a recommended/catalog drafter (built-in or separate),
         // evaluate rungs with it too so the picker can show where the drafter fits.
         if let Some(matched) = self.lineage.variant(model_id)
@@ -2231,13 +2672,13 @@ impl ManagedModelCandidates {
                 &cat_target,
                 cat_drafter.as_ref(),
                 engine_method(method),
-                priority,
+                admission,
             ))
             .await?;
             Ok(Box::pin(self.assessor.assess_rungs_prepared(
                 prepared,
                 Arc::clone(environment),
-                priority,
+                admission,
             ))
             .await?
             .map(|(_, rungs)| (method.clone(), rungs)))
@@ -2268,13 +2709,13 @@ impl ManagedModelCandidates {
                     &target.material,
                     drafter_material.as_ref(),
                     engine_method(&method),
-                    priority,
+                    admission,
                 ))
                 .await?;
                 Ok(Box::pin(self.assessor.assess_rungs_prepared(
                     prepared,
                     Arc::clone(environment),
-                    priority,
+                    admission,
                 ))
                 .await?
                 .map(|(_, rungs)| (method, rungs)))
@@ -2292,7 +2733,7 @@ impl ManagedModelCandidates {
         request: ContextCandidatesRequest,
     ) -> Result<ContextCandidatesResponse, InventoryError> {
         let environment = self.assessor.environment();
-        let priority = AssessmentPriority::Interactive;
+        let admission = AssessmentAdmission::Interactive;
         let (plain_rungs, drafted_rungs) = match request {
             ContextCandidatesRequest::Model { model_id } => {
                 let target = Box::pin(self.model_target(&model_id, Reach::Local)).await?;
@@ -2307,13 +2748,13 @@ impl ManagedModelCandidates {
                     &target.material,
                     None,
                     ModelMethod::Plain,
-                    priority,
+                    admission,
                 ))
                 .await?;
                 let plain = Box::pin(self.assessor.assess_rungs_prepared(
                     plain_prepared,
                     Arc::clone(&environment),
-                    priority,
+                    admission,
                 ))
                 .await?;
                 let drafted = match drafter_choice {
@@ -2334,7 +2775,7 @@ impl ManagedModelCandidates {
                         {
                             let rungs = Box::pin(
                                 self.assessor
-                                    .assess_rungs_for_bundle(config.bundle, priority),
+                                    .assess_rungs_for_bundle(config.bundle, admission),
                             )
                             .await?;
                             // Explicit pinned drafter: all rungs evaluate with that drafter.
@@ -2360,13 +2801,13 @@ impl ManagedModelCandidates {
                     &target.material,
                     drafter.as_ref(),
                     method,
-                    priority,
+                    admission,
                 ))
                 .await?;
                 let rungs = Box::pin(self.assessor.assess_rungs_prepared(
                     prepared,
                     Arc::clone(&environment),
-                    priority,
+                    admission,
                 ))
                 .await?;
                 (rungs, None)
@@ -3029,14 +3470,8 @@ impl ManagedModelCandidates {
         identity: Option<String>,
         material: impl std::future::Future<Output = Result<TargetMaterial, InventoryError>>,
     ) -> Option<CachedModelAssessment> {
-        self.version_assessment_cancellable(
-            group,
-            identity,
-            material,
-            AssessmentPriority::Interactive,
-            None,
-        )
-        .await
+        self.version_assessment_cancellable(group, identity, material, false, None)
+            .await
     }
 
     async fn version_assessment_cancellable(
@@ -3044,13 +3479,15 @@ impl ManagedModelCandidates {
         group: &ClassifiedGroup,
         identity: Option<String>,
         material: impl std::future::Future<Output = Result<TargetMaterial, InventoryError>>,
-        priority: AssessmentPriority,
+        background: bool,
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Option<CachedModelAssessment> {
-        if cancelled
-            .as_ref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-        {
+        let is_cancelled = || {
+            cancelled
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        if is_cancelled() {
             return None;
         }
         if let Some(detail) = &group.unreadable {
@@ -3070,6 +3507,25 @@ impl ManagedModelCandidates {
             .await
             .map_err(|error| tracing::warn!(%error, "candidate version material is unavailable"))
             .ok()?;
+        if is_cancelled() {
+            return None;
+        }
+        let background_permit = if background {
+            let permit = self
+                .assessor
+                .acquire_background_permit(BackgroundPriority::IdleDrip)
+                .await;
+            if is_cancelled() {
+                return None;
+            }
+            Some(permit)
+        } else {
+            None
+        };
+        let admission = match background_permit.as_ref() {
+            Some(permit) => AssessmentAdmission::Background(permit),
+            None => AssessmentAdmission::Interactive,
+        };
         let environment = self.assessor.environment();
         self.assess_in_with_context_cancellable(
             &environment,
@@ -3077,7 +3533,7 @@ impl ManagedModelCandidates {
             None,
             ModelMethod::Plain,
             ContextChoice::Auto,
-            priority,
+            admission,
             cancelled,
         )
         .await
@@ -3271,11 +3727,6 @@ impl ManagedModelCandidates {
         commit: &str,
         background: bool,
     ) -> Result<SearchRecommendation, InventoryError> {
-        let priority = if background {
-            AssessmentPriority::IdleDrip
-        } else {
-            AssessmentPriority::Interactive
-        };
         let environment = self.assessor.environment();
         let cache_key = search_recommendation_cache_key(&environment.id, repository, commit);
         {
@@ -3384,7 +3835,7 @@ impl ManagedModelCandidates {
                             &classified,
                             identity,
                             self.hugging_face_target(snapshot_ref, shard_paths, None),
-                            priority,
+                            background,
                             Some(cancelled),
                         )
                         .await;
@@ -3694,8 +4145,74 @@ impl ManagedModelCandidates {
         } else {
             MAX_LOCAL_SCAN_DEPTH
         };
-        let (_, classified) = self.scan_local(&root, depth).await;
-        let projector = choose_projector(&classified);
+        let (mut root, mut selected) = (root, selected);
+        let (_, mut classified) = self.scan_local(&root, depth).await;
+        let has_selected_target = |classified: &[ClassifiedGroup], selected: &Option<PathBuf>| {
+            classified
+                .iter()
+                .filter(|group| matches!(group.role, CandidateFileRole::Target { .. }))
+                .any(|group| {
+                    selected.as_ref().is_none_or(|selected| {
+                        group.group.files.iter().any(|file| &file.path == selected)
+                    })
+                })
+        };
+        if selected.is_some()
+            && (!has_selected_target(&classified, &selected)
+                && magnitude_service_models::candidate_files::split_shard(&path).is_some()
+                || choose_projector(&classified).is_none()
+                    && root
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(magnitude_service_models::candidate_files::is_quantization_dir_name))
+            && let Some(parent_root) = root.parent().map(Path::to_path_buf)
+            && !(parent_root.is_absolute() && parent_root.parent().is_none())
+            && let Ok(rel_selected) = path.strip_prefix(&parent_root).map(Path::to_path_buf)
+        {
+            let (_, parent_classified) = self.scan_local(&parent_root, 2).await;
+            let rel_selected = Some(rel_selected);
+            let widened_has_target = has_selected_target(&parent_classified, &rel_selected);
+            let had_target = has_selected_target(&classified, &selected);
+            let widened_adds_root_projector = had_target
+                && parent_classified.iter().any(|group| {
+                    group.role == CandidateFileRole::Projector
+                        && group.group.files.len() == 1
+                        && group.group.primary().path.parent() == Some(Path::new(""))
+                });
+            if widened_has_target && (!had_target || widened_adds_root_projector) {
+                root = parent_root;
+                selected = rel_selected;
+                classified = parent_classified;
+            }
+        }
+        let projector = if let Some(selected_rel) = selected.as_ref() {
+            let selected_dir = selected_rel.parent().unwrap_or_else(|| Path::new(""));
+            let same_dir = classified
+                .iter()
+                .filter(|group| {
+                    group.role == CandidateFileRole::Projector
+                        && group.group.files.len() == 1
+                        && group.group.primary().path.parent().unwrap_or_else(|| Path::new(""))
+                            == selected_dir
+                })
+                .min_by_key(|group| (group.group.size_bytes(), group.group.primary().path.clone()));
+            same_dir.or_else(|| {
+                (selected_dir != Path::new("")).then(|| {
+                    classified
+                        .iter()
+                        .filter(|group| {
+                            group.role == CandidateFileRole::Projector
+                                && group.group.files.len() == 1
+                                && group.group.primary().path.parent() == Some(Path::new(""))
+                        })
+                        .min_by_key(|group| {
+                            (group.group.size_bytes(), group.group.primary().path.clone())
+                        })
+                })?
+            })
+        } else {
+            choose_projector(&classified)
+        };
         let targets = classified
             .iter()
             .filter(|group| matches!(group.role, CandidateFileRole::Target { .. }))
@@ -3872,11 +4389,48 @@ impl ManagedModelCandidates {
 
     // Catalog matching ----------------------------------------------------------------------
 
-    /// Each catalog model's shape fingerprint, computed once and concurrently from the release
-    /// header bundle, and its target's weight sample from the same bundle.
+    fn catalog_facts_evidence(&self) -> String {
+        serde_json::to_string(&(
+            CATALOG_FACTS_CACHE_VERSION,
+            magnitude_engine::worker::protocol::EngineBuild::current().0,
+            &self.catalog_digest,
+        ))
+        .expect("catalog facts cache evidence is serializable")
+    }
+
+    /// Each catalog model's shape fingerprint, loaded from [`ModelCache`] when present or computed
+    /// once and concurrently from the release header bundle, and its target's weight sample from
+    /// the same bundle.
     async fn catalog_facts(&self) -> &CatalogFacts {
         self.catalog_facts
             .get_or_init(|| async {
+                let release = self.assessor.release_catalog();
+                let weight_samples = self
+                    .lineage
+                    .representatives()
+                    .filter_map(|candidate| {
+                        let bundle = servable_model_bundle_key_for_bundle(
+                            &candidate.model.configuration.bundle,
+                        );
+                        Some((candidate.model_id, release.target_weight_sample(&bundle)?.clone()))
+                    })
+                    .collect();
+                let evidence = self.catalog_facts_evidence();
+                {
+                    let models = Arc::clone(self.models());
+                    let key = evidence.clone();
+                    if let Some(cached) =
+                        magnitude_service_utils::blocking::run(move || {
+                            models.read_catalog_facts(&key)
+                        })
+                        .await
+                    {
+                        return CatalogFacts {
+                            fingerprints: cached.fingerprints,
+                            weight_samples,
+                        };
+                    }
+                }
                 let representatives = self.lineage.representatives().collect::<Vec<_>>();
                 let facts = futures_util::stream::iter(representatives.into_iter().map(|candidate| async move {
                     let model_id = candidate.model_id;
@@ -3941,23 +4495,26 @@ impl ManagedModelCandidates {
                 .filter_map(std::future::ready)
                 .collect::<Vec<_>>()
                 .await;
-                let mut catalog = CatalogFacts::default();
+                let mut fingerprints = Vec::new();
                 for (model_id, fingerprint) in facts {
                     if let Some(fingerprint) = fingerprint {
-                        catalog.fingerprints.push((model_id, fingerprint));
+                        fingerprints.push((model_id, fingerprint));
                     }
                 }
-                let release = self.assessor.release_catalog();
-                catalog.weight_samples = self
-                    .lineage
-                    .representatives()
-                    .filter_map(|candidate| {
-                        let bundle =
-                            servable_model_bundle_key_for_bundle(&candidate.model.configuration.bundle);
-                        Some((candidate.model_id, release.target_weight_sample(&bundle)?.clone()))
+                {
+                    let models = Arc::clone(self.models());
+                    let cached = CachedCatalogFacts {
+                        fingerprints: fingerprints.clone(),
+                    };
+                    magnitude_service_utils::blocking::run(move || {
+                        models.write_catalog_facts(&evidence, &cached);
                     })
-                    .collect();
-                catalog
+                    .await;
+                }
+                CatalogFacts {
+                    fingerprints,
+                    weight_samples,
+                }
             })
             .await
     }
@@ -4154,6 +4711,28 @@ impl ManagedModelCandidates {
         match &candidate.source {
             CandidateSource::HuggingFace { repository, commit } => {
                 let snapshot = self.snapshot(repository.as_str(), commit).await?;
+                let shards = if shards
+                    .iter()
+                    .all(|path| snapshot.gguf_files.iter().any(|file| file.path == *path))
+                {
+                    shards
+                } else if snapshot.gguf_files.iter().any(|file| file.path == primary)
+                    && (shards.len() == 1
+                        || shards
+                            .iter()
+                            .map(|path| path_string(path))
+                            .collect::<Vec<_>>()
+                            == magnitude_service_models::candidate_files::split_set(&path_string(
+                                &primary,
+                            )))
+                {
+                    // Callers that only knew the primary shard or a stem-guessed `split_set`
+                    // (e.g. a NotInstalled shared-shard model whose later shard lives in `ngram/`)
+                    // delegate to the single shard-resolution authority on the pinned snapshot.
+                    Box::pin(self.models().resolve_snapshot_shards(&snapshot, &primary)).await?
+                } else {
+                    shards
+                };
                 let projector = candidate
                     .projector
                     .as_ref()
@@ -4229,7 +4808,8 @@ impl ManagedModelCandidates {
         }
     }
 
-    /// A catalog model's target: its release material.
+    /// A catalog model's target: its release material, plus any local folders where its weights
+    /// are installed so sibling drafters (such as `DFlash2-EQ4.gguf`) next to it are discovered.
     fn catalog_target<'a>(
         &'a self,
         model_id: &'a ModelId,
@@ -4258,11 +4838,27 @@ impl ManagedModelCandidates {
             } else {
                 self.target_material(bundle).await?
             };
+            let mut folders = Vec::new();
+            let locations = self
+                .resolver
+                .get()
+                .and_then(|resolver| resolver.custom_model_locations(model_id).ok())
+                .filter(|locations| !locations.is_empty());
+            if let Some(locations) = locations {
+                for location in locations {
+                    if let Some(parent) = location.parent() {
+                        let folder = DrafterFolder::whole(parent.to_path_buf());
+                        if !folders.contains(&folder) {
+                            folders.push(folder);
+                        }
+                    }
+                }
+            }
             Ok(DrafterTarget {
                 material,
                 repository: None,
                 primary: None,
-                folders: Vec::new(),
+                folders,
                 snapshot: None,
                 downloaded_from: None,
                 lineage: BTreeSet::new(),
@@ -4388,7 +4984,7 @@ impl ManagedModelCandidates {
                 Reach::Hub => {
                     let snapshot = match self.snapshot(repository, revision).await {
                         Ok(snapshot) => Some(snapshot),
-                        Err(error) if transient(&error) => return Err(error),
+                        Err(error) if error.transient() => return Err(error),
                         Err(_) => None,
                     };
                     let first_hop = snapshot
@@ -4524,7 +5120,7 @@ impl ManagedModelCandidates {
                 other,
                 stop_at_first_automatic,
                 progress,
-                AssessmentPriority::Interactive,
+                AssessmentAdmission::Interactive,
             )
             .await
         })
@@ -4539,17 +5135,17 @@ impl ManagedModelCandidates {
         other: Option<&'a str>,
         stop_at_first_automatic: bool,
         progress: &'a InspectionProgress,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'a>,
     ) -> BoxFuture<'a, Result<DrafterList, InventoryError>> {
         Box::pin(async move {
             let bare = self
-                .assess_in_with_context_priority(
+                .assess_in_with_context_admission(
                     environment,
                     &target.material,
                     None,
                     ModelMethod::Plain,
                     context_choice,
-                    priority,
+                    admission,
                 )
                 .await?;
             if matches!(bare.profile, ModelAssessment::Unsupported { .. }) {
@@ -4583,13 +5179,13 @@ impl ManagedModelCandidates {
                 bare.clone()
             } else {
                 let own = self
-                    .assess_in_with_context_priority(
+                    .assess_in_with_context_admission(
                         environment,
                         &target.material,
                         None,
                         ModelMethod::Auto,
                         context_choice,
-                        priority,
+                        admission,
                     )
                     .await;
                 progress.drafter_checked();
@@ -4631,31 +5227,10 @@ impl ManagedModelCandidates {
                     }
                 })
             };
-            // A catalog model, and a file that is exactly a catalog model's target, use only that
-            // catalog model's drafter, unless it doesn't fit or isn't faster on this machine,
-            // and their built-in heads, which serve while that drafter is not on this computer.
+            // Always include sibling drafters (`next_to_model`, e.g. local `DFlash2-EQ4.gguf`
+            // sitting beside a catalog or exact-catalog model) and always evaluate an explicit
+            // `other` drafter reference even for catalog/exact-catalog targets.
             let exact_catalog = matches!(&matched, Some((_, DrafterLineage::Exact)));
-            if target.catalog.is_some() || exact_catalog {
-                let Some((matched, lineage)) = &matched else {
-                    return Ok(DrafterList::default());
-                };
-                let catalog = self
-                    .catalog_drafter(
-                        environment,
-                        target,
-                        context_choice,
-                        plain,
-                        matched,
-                        *lineage,
-                        progress,
-                        priority,
-                    )
-                    .await;
-                return Ok(DrafterList {
-                    candidates: in_choice_order(catalog.into_iter().chain(built_in()).collect()),
-                    entered: None,
-                });
-            }
             let done = |candidates: &[DrafterCandidate]| {
                 stop_at_first_automatic && candidates.iter().any(|candidate| candidate.automatic)
             };
@@ -4670,12 +5245,28 @@ impl ManagedModelCandidates {
                     plain,
                     catalog_file.as_deref(),
                     progress,
-                    priority,
+                    admission,
                 )
                 .await?;
-            // The best catalog match's drafter; when the engine rejects it, the fingerprint-matched
-            // catalog model's drafter is offered too.
-            for (matched, lineage) in &matches {
+            // Deduplicate sibling drafters cleanly by canonical path.
+            {
+                let mut seen_paths = BTreeSet::new();
+                candidates.retain(|candidate| match &candidate.reference {
+                    DrafterReference::Local { path } => {
+                        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                        seen_paths.insert(canonical)
+                    }
+                    _ => true,
+                });
+            }
+            let catalog_matches: &[_] = if target.catalog.is_some() || exact_catalog {
+                &matches[..matches.len().min(1)]
+            } else {
+                &matches
+            };
+            // The best catalog match's drafter; when the engine rejects it on a non-catalog target,
+            // the fingerprint-matched catalog model's drafter is offered too.
+            for (matched, lineage) in catalog_matches {
                 if done(&candidates) {
                     break;
                 }
@@ -4688,12 +5279,17 @@ impl ManagedModelCandidates {
                         matched,
                         *lineage,
                         progress,
-                        priority,
+                        admission,
                     )
                     .await
                 else {
                     continue;
                 };
+                // Deduplicate only when `next_to_model` produced the exact same reference key
+                // (never drop a user's local folder `NextToModel` drafter just because its bytes
+                // match a remote curated drafter).
+                let catalog_key = reference_key(&candidate.reference);
+                candidates.retain(|existing| reference_key(&existing.reference) != catalog_key);
                 let bound = is_bound(&candidate.verdict);
                 candidates.push(candidate);
                 if bound {
@@ -4729,7 +5325,7 @@ impl ManagedModelCandidates {
                             &matched_catalog,
                             DrafterLineage::None,
                             &InspectionProgress::silent(),
-                            priority,
+                            admission,
                         )
                         .await
                     {
@@ -4749,7 +5345,7 @@ impl ManagedModelCandidates {
                             context_choice,
                             &related,
                             other,
-                            priority,
+                            admission,
                         )
                         .await?;
                     let key = reference_key(&candidate.reference);
@@ -4787,7 +5383,7 @@ impl ManagedModelCandidates {
         matched: &'a CatalogLineageMatch,
         lineage: DrafterLineage,
         progress: &'a InspectionProgress,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'a>,
     ) -> BoxFuture<'a, Option<DrafterCandidate>> {
         Box::pin(async move {
             let ServableModelBundle::SpeculativeDecoding {
@@ -4809,7 +5405,7 @@ impl ManagedModelCandidates {
                     lineage,
                     draft_source,
                     method,
-                    priority,
+                    admission,
                 )
                 .await;
             progress.drafter_checked();
@@ -4828,7 +5424,7 @@ impl ManagedModelCandidates {
         lineage: DrafterLineage,
         draft_source: &SpeculativeDraftSource,
         method: &SpeculativeMethod,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Option<DrafterCandidate> {
         let (drafter, size_bytes, on_this_computer, reference) = match draft_source {
             SpeculativeDraftSource::Embedded => (None, 0, true, DrafterReference::Embedded),
@@ -4857,13 +5453,13 @@ impl ManagedModelCandidates {
             }
         };
         let assessed = self
-            .assess_in_with_context_priority(
+            .assess_in_with_context_admission(
                 environment,
                 &target.material,
                 drafter.as_ref(),
                 engine_method(method),
                 context_choice,
-                priority,
+                admission,
             )
             .await
             .map_err(|error| tracing::warn!(%error, "catalog drafter assessment failed"))
@@ -4912,7 +5508,7 @@ impl ManagedModelCandidates {
         plain: &ModelAssessment,
         catalog_file: Option<&str>,
         progress: &InspectionProgress,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Result<Vec<DrafterCandidate>, InventoryError> {
         let outside_catalog = |snapshot: &HuggingFaceRepositorySnapshot, path: &Path| {
             let key = reference_key(&DrafterReference::HuggingFace {
@@ -4928,7 +5524,7 @@ impl ManagedModelCandidates {
                 .await
             {
                 Ok(classified) => classified,
-                Err(error) if transient(&error) => return Err(error),
+                Err(error) if error.transient() => return Err(error),
                 Err(_) => return Ok(Vec::new()),
             };
             let pending = classified
@@ -4940,7 +5536,7 @@ impl ManagedModelCandidates {
                 .map(|path| async move {
                     let material = match self.hugging_face_drafter(snapshot, &path).await {
                         Ok(material) => material,
-                        Err(error) if transient(&error) => return Err(error),
+                        Err(error) if error.transient() => return Err(error),
                         Err(_) => return Ok(None),
                     };
                     Ok(self
@@ -4952,7 +5548,7 @@ impl ManagedModelCandidates {
                             snapshot,
                             path,
                             material,
-                            priority,
+                            admission,
                         )
                         .await)
                 })
@@ -5003,7 +5599,7 @@ impl ManagedModelCandidates {
                                 snapshot,
                                 path,
                                 material,
-                                priority,
+                                admission,
                             )
                             .await)
                     })
@@ -5029,7 +5625,7 @@ impl ManagedModelCandidates {
                                 plain,
                                 folder.path.join(&group.group.primary().path),
                                 group.group.size_bytes(),
-                                priority,
+                                admission,
                             )
                             .await)
                     }),
@@ -5050,11 +5646,11 @@ impl ManagedModelCandidates {
         snapshot: &HuggingFaceRepositorySnapshot,
         path: PathBuf,
         material: DrafterMaterial,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Option<DrafterCandidate> {
         let file = snapshot_file(snapshot, &path).ok()?;
         let assessed = self
-            .drafter_assessment(environment, target, &material, context_choice, priority)
+            .drafter_assessment(environment, target, &material, context_choice, admission)
             .await?;
         let verdict = verdict_of(&assessed);
         let (automatic, withheld_reason) = automatic_admission(true, &verdict, plain, &assessed);
@@ -5091,11 +5687,11 @@ impl ManagedModelCandidates {
         plain: &ModelAssessment,
         path: PathBuf,
         size_bytes: u64,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Option<DrafterCandidate> {
         let material = self.local_drafter(path.clone()).ok()?;
         let assessed = self
-            .drafter_assessment(environment, target, &material, context_choice, priority)
+            .drafter_assessment(environment, target, &material, context_choice, admission)
             .await?;
         let verdict = verdict_of(&assessed);
         let (automatic, withheld_reason) = automatic_admission(true, &verdict, plain, &assessed);
@@ -5124,7 +5720,7 @@ impl ManagedModelCandidates {
         context_choice: ContextChoice,
         related: &BTreeSet<String>,
         reference: &str,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Result<DrafterCandidate, InventoryError> {
         let reference = reference.trim();
         let local = Path::new(reference);
@@ -5135,14 +5731,15 @@ impl ManagedModelCandidates {
                 related,
             );
             let assessed = self
-                .drafter_assessment(environment, target, &material, context_choice, priority)
+                .drafter_assessment(environment, target, &material, context_choice, admission)
                 .await
                 .ok_or_else(|| InventoryError::Internal("drafter assessment failed".to_owned()))?;
             let verdict = verdict_of(&assessed);
+            let withheld_reason = drafter_fit_withheld(&verdict, None, &assessed);
             return Ok(DrafterCandidate {
                 category: DrafterCategory::Other,
                 automatic: false,
-                withheld_reason: None,
+                withheld_reason,
                 reference: DrafterReference::Local {
                     path: local.to_path_buf(),
                 },
@@ -5186,10 +5783,11 @@ impl ManagedModelCandidates {
         lineage.extend(self.header_lineage(&material.path, &material.headers));
         let lineage = lineage_kind(&lineage, related);
         let assessed = self
-            .drafter_assessment(environment, target, &material, context_choice, priority)
+            .drafter_assessment(environment, target, &material, context_choice, admission)
             .await
             .ok_or_else(|| InventoryError::Internal("drafter assessment failed".to_owned()))?;
         let verdict = verdict_of(&assessed);
+        let withheld_reason = drafter_fit_withheld(&verdict, None, &assessed);
         let reference = DrafterReference::HuggingFace {
             repository: hugging_face_id(&snapshot.repository),
             commit: snapshot.commit.clone(),
@@ -5200,7 +5798,7 @@ impl ManagedModelCandidates {
         Ok(DrafterCandidate {
             category: DrafterCategory::Other,
             automatic: false,
-            withheld_reason: None,
+            withheld_reason,
             reference,
             name: format!("{}/{}", snapshot.repository, path_string(&path)),
             label: other_drafter_label(lineage),
@@ -5219,15 +5817,15 @@ impl ManagedModelCandidates {
         target: &DrafterTarget,
         drafter: &DrafterMaterial,
         context_choice: ContextChoice,
-        priority: AssessmentPriority,
+        admission: AssessmentAdmission<'_>,
     ) -> Option<ModelAssessment> {
-        self.assess_in_with_context_priority(
+        self.assess_in_with_context_admission(
             environment,
             &target.material,
             Some(drafter),
             ModelMethod::Auto,
             context_choice,
-            priority,
+            admission,
         )
         .await
         .map(|assessed| assessed.profile)
@@ -6079,32 +6677,50 @@ fn rung_drafter_admitted(
     }
 }
 
-/// Whether an automatic-eligible candidate should be selected automatically, or why it was
-/// withheld on this machine.
+/// Single-owner drafter fit verdict shared across automatic candidates,
+/// fingerprint-matched catalog drafters, explicit `other_drafter` candidates
+/// (`DrafterReference::Local` and `HuggingFace`), and Explore drafter fit
+/// checks: returns `Some(DrafterWithheldReason::DoesNotFit)` whenever `verdict`
+/// is bound and either `drafted` (or `plain`, when provided) does not fit.
+fn drafter_fit_withheld(
+    verdict: &DrafterVerdict,
+    plain: Option<&ModelAssessment>,
+    drafted: &ModelAssessment,
+) -> Option<DrafterWithheldReason> {
+    if !is_bound(verdict) {
+        return None;
+    }
+    if !fits(drafted) || plain.is_some_and(|plain| !fits(plain)) {
+        Some(DrafterWithheldReason::DoesNotFit)
+    } else {
+        None
+    }
+}
+
+/// Whether a candidate should be selected automatically, and its single-owner
+/// fit verdict (`DoesNotFit` when bound and unable to fit on this machine).
 fn automatic_admission(
     eligible: bool,
     verdict: &DrafterVerdict,
     plain: &ModelAssessment,
     drafted: &ModelAssessment,
 ) -> (bool, Option<DrafterWithheldReason>) {
-    if !eligible || !is_bound(verdict) {
-        return (false, None);
-    }
-    match drafter_admission(plain, drafted) {
-        Ok(()) => (true, None),
-        Err(reason) => (false, Some(reason)),
-    }
+    let withheld_reason = drafter_fit_withheld(verdict, Some(plain), drafted);
+    let automatic = eligible && is_bound(verdict) && withheld_reason.is_none();
+    (automatic, withheld_reason)
 }
 
 /// Candidates in automatic-choice order: by category (`DrafterCategory`'s order), then by method
-/// (LiLiCorr, DFlash2, DSpark, DFlash, MTP; one with no known method last), then the smaller download, and
-/// otherwise in enumeration order. The first bound candidate in this order is the recommendation.
+/// (LiLiCorr, DFlash2, DSpark, DFlash, MTP; one with no known method last), then the smaller
+/// download (0 when already on this computer), then smaller actual file/memory size (`size_bytes`)
+/// so a cached `EQ4` beats a cached `BF16` instead of alphabetical filename order.
 fn in_choice_order(mut candidates: Vec<DrafterCandidate>) -> Vec<DrafterCandidate> {
     candidates.sort_by_key(|candidate| {
         (
             candidate.category,
             candidate.method.as_ref().map_or(usize::MAX, method_rank),
             download_bytes(candidate),
+            candidate.size_bytes,
         )
     });
     candidates
@@ -6247,20 +6863,6 @@ fn catalog_draft_key(
 
 /// A single-file Hugging Face drafter's bytes: the header digest its material was read with, its
 /// size, and its Hub SHA-256 when the Hub gives one.
-/// Whether a failure may not recur: the Hub or the disk failed to answer, or something was busy,
-/// rather than an answer that something isn't there or can't be used.
-fn transient(error: &InventoryError) -> bool {
-    match error {
-        InventoryError::Upstream(_)
-        | InventoryError::Io(_)
-        | InventoryError::NotReady(_)
-        | InventoryError::Busy(_)
-        | InventoryError::ConcurrentMutation(_) => true,
-        InventoryError::ModelOperation { retryable, .. } => *retryable,
-        _ => false,
-    }
-}
-
 fn hugging_face_drafter_content(
     file: &HuggingFaceRepositoryFile,
     material: &DrafterMaterial,
@@ -6458,7 +7060,7 @@ fn classify_local(
     files: &[CandidateGguf],
     architectures: &RecognizedArchitectures,
 ) -> Vec<ClassifiedGroup> {
-    group_ggufs(files)
+    magnitude_service_models::candidate_files::resolve_local_split_groups(root, files)
         .into_iter()
         .filter_map(|group| {
             let (gguf, classification) = store
@@ -6510,6 +7112,63 @@ fn header_digest(store: &ManagedModelStore, path: &Path) -> Option<String> {
         .local_gguf(path)
         .ok()
         .map(|gguf| gguf.inspection.header_digest)
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+struct LocalEnrichmentFolderEntry {
+    name: String,
+    len: u64,
+    modified: Option<(u64, u32)>,
+    link_target: Option<String>,
+}
+
+/// Digest entries for `.gguf` files in a local folder matching `scan_ggufs`:
+/// skips dotfiles and follows symlinks (`std::fs::metadata`) so symlinked
+/// Hugging Face snapshot entries (`snapshots/<rev>/*.gguf -> ../../blobs/<sha>`)
+/// participate in `local_enrichment_evidence` invalidation.
+fn local_enrichment_folder_entries(
+    path: &Path,
+    prefix: Option<&str>,
+) -> Vec<LocalEnrichmentFolderEntry> {
+    let mut entries = Vec::new();
+    if let Ok(read_dir) = std::fs::read_dir(path) {
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') {
+                continue;
+            }
+            if !name_str.to_ascii_lowercase().ends_with(".gguf") {
+                continue;
+            }
+            if prefix.is_some_and(|prefix| !name_str.starts_with(prefix)) {
+                continue;
+            }
+            let entry_path = entry.path();
+            if let Ok(meta) = std::fs::metadata(&entry_path)
+                && meta.is_file()
+            {
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| (d.as_secs(), d.subsec_nanos()));
+                let link_target = std::fs::read_link(&entry_path)
+                    .ok()
+                    .map(|target| path_string(&target));
+                entries.push(LocalEnrichmentFolderEntry {
+                    name: name_str.to_owned(),
+                    len: meta.len(),
+                    modified,
+                    link_target,
+                });
+            }
+        }
+    }
+    entries.sort();
+    entries
 }
 
 /// GGUF files under `root`, named by the paths the user sees: a symlinked file (a Hugging Face
@@ -7532,7 +8191,7 @@ fn read_cached_in_store<T>(
 
 #[cfg(test)]
 #[path = "candidate_tests.rs"]
-mod hub_tests;
+pub(crate) mod hub_tests;
 
 #[cfg(test)]
 mod tests {
@@ -8038,6 +8697,31 @@ mod tests {
     }
 
     #[test]
+    fn cached_drafters_prefer_smaller_size_over_alphabetical_order() {
+        use SpeculativeMethod::DFlash2;
+        let mut bf16 = candidate(
+            DrafterCategory::NextToModel,
+            Some(DFlash2),
+            2_600_000_000,
+            "Qwen3.8-DFlash2-BF16.gguf",
+        );
+        bf16.on_this_computer = true;
+        let mut eq4 = candidate(
+            DrafterCategory::NextToModel,
+            Some(DFlash2),
+            700_000_000,
+            "Qwen3.8-DFlash2-EQ4.gguf",
+        );
+        eq4.on_this_computer = true;
+        let ordered = in_choice_order(vec![bf16, eq4]);
+        assert_eq!(
+            names(&ordered),
+            ["Qwen3.8-DFlash2-EQ4.gguf", "Qwen3.8-DFlash2-BF16.gguf"],
+            "smaller local/cached DFlash2-EQ4 must beat larger DFlash2-BF16 instead of alphabetical order"
+        );
+    }
+
+    #[test]
     fn candidate_enrichment_keeps_a_single_entry_per_model() {
         let model_id: ModelId = "hf:test/enrichment-model/enrichment-model-q4.gguf"
             .parse()
@@ -8482,10 +9166,15 @@ mod tests {
         );
 
         // Ineligible (user-entered Other or untested Fingerprint) and rejected candidates are
-        // never marked automatic and never marked withheld.
+        // never marked automatic; when an ineligible bound candidate does not fit, it still
+        // reports DoesNotFit so the UI never presents an un-fittable drafter as fitting.
         assert_eq!(
             automatic_admission(false, &bound, &plain_pending, &drafted_pending),
             (false, None)
+        );
+        assert_eq!(
+            automatic_admission(false, &bound, &plain_pending, &no_fit_drafted),
+            (false, Some(DrafterWithheldReason::DoesNotFit))
         );
         let rejected = DrafterVerdict::Rejected {
             reasons: Vec::new(),
@@ -8493,6 +9182,10 @@ mod tests {
         };
         assert_eq!(
             automatic_admission(true, &rejected, &plain_pending, &drafted_pending),
+            (false, None)
+        );
+        assert_eq!(
+            automatic_admission(true, &rejected, &plain_pending, &no_fit_drafted),
             (false, None)
         );
     }
@@ -8857,5 +9550,47 @@ mod tests {
         assert_eq!(stored.target_id, new_target.1);
         assert_eq!(stored.reach, Reach::Local);
         assert_eq!(stored.result, local_result);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_enrichment_folder_entries_follow_symlinks_and_skip_dotfiles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blobs = dir.path().join("blobs");
+        let snapshot = dir.path().join("snapshot");
+        std::fs::create_dir_all(&blobs).expect("create blobs");
+        std::fs::create_dir_all(&snapshot).expect("create snapshot");
+
+        let blob_a = blobs.join("sha-a");
+        let blob_b = blobs.join("sha-b");
+        std::fs::write(&blob_a, b"draft-v1").expect("write blob a");
+        std::fs::write(&blob_b, b"draft-v2-longer").expect("write blob b");
+
+        // Dotfile must be ignored (matching `scan_ggufs`).
+        std::fs::write(snapshot.join(".hidden-draft.gguf"), b"hidden").expect("write hidden");
+        let base = local_enrichment_folder_entries(&snapshot, None);
+        assert!(base.is_empty(), "dotfiles must be skipped: {base:?}");
+
+        // Adding a symlinked `.gguf` drafter changes the folder digest.
+        let link = snapshot.join("drafter.gguf");
+        std::os::unix::fs::symlink(&blob_a, &link).expect("symlink blob a");
+        let with_a = local_enrichment_folder_entries(&snapshot, None);
+        assert_eq!(with_a.len(), 1);
+        assert_eq!(with_a[0].name, "drafter.gguf");
+        assert_eq!(with_a[0].len, 8);
+        assert_ne!(with_a, base);
+
+        // Retargeting the symlink to another blob changes the folder digest.
+        std::fs::remove_file(&link).expect("remove old symlink");
+        std::os::unix::fs::symlink(&blob_b, &link).expect("symlink blob b");
+        let with_b = local_enrichment_folder_entries(&snapshot, None);
+        assert_eq!(with_b.len(), 1);
+        assert_eq!(with_b[0].len, 15);
+        assert_ne!(with_b, with_a);
+
+        // Removing the symlink changes the folder digest back to empty.
+        std::fs::remove_file(&link).expect("remove symlink");
+        let after_remove = local_enrichment_folder_entries(&snapshot, None);
+        assert_eq!(after_remove, base);
     }
 }

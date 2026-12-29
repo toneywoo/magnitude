@@ -281,6 +281,7 @@ fn bank_regrows_immediately_from_ledger_valuation_after_shrink() {
             pressure: Some(seismic::PressureLevel::Normal),
             psi_stall_us: None,
             lag: NO_LAG,
+            applied_floor: 0,
             user_reserve: 0,
             user_cap: None,
             commit_headroom: None,
@@ -594,11 +595,12 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
         BankTier::Host => &host,
     };
     let no_pause = [0.0; BankTier::COUNT];
+    let no_idle = [0u64; BankTier::COUNT];
 
     // Before a resize pause is observed, any >= 1-block growth is admitted
     // (no arbitrary 256 MiB / sat_charge/64 suppression).
     assert_eq!(
-        super::select_bank_move(&[(&experts, 101)], ledger_of, &[None; BankTier::COUNT], &no_pause, 0, false, t0),
+        super::select_bank_move(&[(&experts, 101)], ledger_of, &[None; BankTier::COUNT], &no_pause, &no_idle, false, t0),
         Some((BankHolding::Experts, BankMove::Grow { to: 101 })),
     );
 
@@ -619,11 +621,11 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
     let mut high_pause = [0.0; BankTier::COUNT];
     high_pause[BankTier::Bank.index()] = 0.05;
     assert_eq!(
-        super::select_bank_move(&[(&experts, 101)], ledger_of, &[None; BankTier::COUNT], &high_pause, 0, false, t0),
+        super::select_bank_move(&[(&experts, 101)], ledger_of, &[None; BankTier::COUNT], &high_pause, &no_idle, false, t0),
         None,
     );
     assert_eq!(
-        super::select_bank_move(&[(&experts, 101), (&host_target, 512)], ledger_of, &[None; BankTier::COUNT], &high_pause, 0, false, t0),
+        super::select_bank_move(&[(&experts, 101), (&host_target, 512)], ledger_of, &[None; BankTier::COUNT], &high_pause, &no_idle, false, t0),
         Some((BankHolding::Host, BankMove::Grow { to: 512 })),
     );
     // With a 0.005 s resize pause (< 0.016 s saved), even a 1-slot partial grow
@@ -631,12 +633,12 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
     let mut low_pause = [0.0; BankTier::COUNT];
     low_pause[BankTier::Bank.index()] = 0.005;
     assert_eq!(
-        super::select_bank_move(&[(&experts, 101)], ledger_of, &[None; BankTier::COUNT], &low_pause, 0, false, t0),
+        super::select_bank_move(&[(&experts, 101)], ledger_of, &[None; BankTier::COUNT], &low_pause, &no_idle, false, t0),
         Some((BankHolding::Experts, BankMove::Grow { to: 101 })),
     );
     // Shrink on a later holding still beats an eligible grow on an earlier holding.
     assert_eq!(
-        super::select_bank_move(&[(&experts, 512), (&host_target, 100)], ledger_of, &[None; BankTier::COUNT], &no_pause, 0, false, t0),
+        super::select_bank_move(&[(&experts, 512), (&host_target, 100)], ledger_of, &[None; BankTier::COUNT], &no_pause, &no_idle, false, t0),
         Some((BankHolding::Host, BankMove::Shrink { to: 100 })),
     );
 }
@@ -668,7 +670,7 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
     device.read(device.sampled(t1), Reading::device(TOTAL, TOTAL - OTHERS - block_bytes, NO_LAG));
     let est = device.estimate();
     let mut refused = [None; BankTier::COUNT];
-    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(None, &est, BankTier::Bank, 57, t1));
+    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(None, &est, BankTier::Bank, 57, 0, t1));
 
     let ledger_of = |tier| match tier {
         BankTier::Bank => &device,
@@ -696,15 +698,16 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
     };
 
     let no_pause = [0.0; BankTier::COUNT];
+    let no_idle = [0u64; BankTier::COUNT];
     // Unchanged store: Experts growth is latched (no retry spam).
-    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, 0, false, t1), None);
+    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, &no_idle, false, t1), None);
     // Sub-unit jitter (< block_bytes) still stays latched.
     let t2 = t1 + Duration::from_millis(50);
     device.read(device.sampled(t2), Reading::device(TOTAL, TOTAL - OTHERS - block_bytes + (block_bytes - 1), NO_LAG));
-    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, 0, false, t2), None);
+    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, &no_idle, false, t2), None);
     // Host on BankTier::Host is NOT starved while BankTier::Bank is latched.
     assert_eq!(
-        super::select_bank_move(&[(&experts, 512), (&host_target, 512)], ledger_of, &refused, &no_pause, 0, false, t2),
+        super::select_bank_move(&[(&experts, 512), (&host_target, 512)], ledger_of, &refused, &no_pause, &no_idle, false, t2),
         Some((BankHolding::Host, BankMove::Grow { to: 512 })),
     );
 
@@ -712,20 +715,20 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
     let t3 = t2 + Duration::from_millis(50);
     device.read(device.sampled(t3), Reading::device(TOTAL, TOTAL - OTHERS, NO_LAG));
     assert_eq!(
-        super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, 0, false, t3),
+        super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, &no_idle, false, t3),
         Some((BankHolding::Experts, BankMove::Grow { to: 512 })),
     );
 
     // Reset reading back to refusal baseline, then release >= block_bytes of own allocation.
     let t4 = t3 + Duration::from_millis(50);
     device.read(device.sampled(t4), Reading::device(TOTAL, TOTAL - OTHERS - block_bytes, NO_LAG));
-    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, 0, false, t4), None);
+    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, &no_idle, false, t4), None);
     device.change(|_| {
         held.entry().freed(&held.entry().change(), block_bytes, seismic::memory::Wiring::Pageable);
         drop(held);
     });
     assert_eq!(
-        super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, 0, false, t4),
+        super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause, &no_idle, false, t4),
         Some((BankHolding::Experts, BankMove::Grow { to: 512 })),
     );
 }
@@ -776,7 +779,7 @@ fn growth_refusal_breaks_on_yielding_graph_slots_without_deadlocking_idle_class(
     let est = device.estimate();
     assert!(!est.graph_slots_yield_to_bank(), "precondition: higher-value GraphSlots must not yield");
     let mut refused = [None; BankTier::COUNT];
-    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(None, &est, BankTier::Bank, 64, t2));
+    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(None, &est, BankTier::Bank, 64, idle_bytes, t2));
 
     let ledger_of = |tier| match tier {
         BankTier::Bank => &device,
@@ -803,9 +806,12 @@ fn growth_refusal_breaks_on_yielding_graph_slots_without_deadlocking_idle_class(
         charge: Box::new(move |slots| slots * slot_bytes),
     };
     let no_pause = [0.0; BankTier::COUNT];
+    let mut idle_dev = [0u64; BankTier::COUNT];
+    idle_dev[BankTier::Bank.index()] = idle_bytes;
+    let no_idle = [0u64; BankTier::COUNT];
 
     // Non-yielding GraphSlots: latch remains closed.
-    assert_eq!(super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, idle_bytes, false, t2), None);
+    assert_eq!(super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, &idle_dev, false, t2), None);
 
     // Once decode values Bank above retired GraphSlots, GraphSlots yields to Bank:
     // Experts breaks the latch so grow_expert_bank can release IdleClass, while
@@ -814,17 +820,17 @@ fn growth_refusal_breaks_on_yielding_graph_slots_without_deadlocking_idle_class(
     bank_cache.value(Value::recompute(10.0, 1, std::num::NonZeroU64::new(block_bytes).unwrap()));
     assert!(device.estimate().graph_slots_yield_to_bank(), "precondition: lower-value GraphSlots yields to Bank");
     assert_eq!(
-        super::select_bank_move(&[(&table, 8)], ledger_of, &refused, &no_pause, idle_bytes, false, t2),
+        super::select_bank_move(&[(&table, 8)], ledger_of, &refused, &no_pause, &idle_dev, false, t2),
         None,
         "auxiliary Table must not break growth_refused via yielding GraphSlots"
     );
     assert_eq!(
-        super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, 0, false, t2),
+        super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, &no_idle, false, t2),
         None,
         "zero IdleClass bytes must not break growth_refused"
     );
     assert_eq!(
-        super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, idle_bytes, false, t2),
+        super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, &idle_dev, false, t2),
         Some((BankHolding::Experts, BankMove::Grow { to: 75 })),
         "actionable yielding GraphSlots must break growth_refused for Experts so IdleClass release is never deadlocked"
     );
@@ -875,7 +881,7 @@ fn growth_refusal_does_not_spin_when_yielding_graph_slots_or_prefix_cannot_trigg
     assert_eq!(est.bank_free(), free_bytes);
 
     let mut refused = [None; BankTier::COUNT];
-    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(None, &est, BankTier::Bank, 64, t2));
+    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(None, &est, BankTier::Bank, 64, 0, t2));
     let ledger_of = |tier| match tier {
         BankTier::Bank => &device,
         BankTier::Host => &host,
@@ -891,11 +897,13 @@ fn growth_refusal_does_not_spin_when_yielding_graph_slots_or_prefix_cannot_trigg
         charge: Box::new(move |slots| slots * slot_bytes),
     };
     let no_pause = [0.0; BankTier::COUNT];
+    let mut idle_dev = [0u64; BankTier::COUNT];
+    idle_dev[BankTier::Bank.index()] = yielding_bytes;
 
     // Case 1: 16 MiB target fits in 64 MiB free_headroom -> grow_expert_bank
     // skips IdleClass release -> latch MUST stay closed (zero retry spin).
     assert_eq!(
-        super::select_bank_move(&[(&experts, 65)], ledger_of, &refused, &no_pause, yielding_bytes, false, t2),
+        super::select_bank_move(&[(&experts, 65)], ledger_of, &refused, &no_pause, &idle_dev, false, t2),
         None,
         "16 MiB target fitting in 64 MiB free must not reopen growth_refused via yielding GraphSlots"
     );
@@ -911,7 +919,7 @@ fn growth_refusal_does_not_spin_when_yielding_graph_slots_or_prefix_cannot_trigg
     assert!(device.estimate().prefix_yields_to_bank(), "precondition: Prefix yields to Bank");
     assert_eq!(device.estimate().cache_of(CacheKind::GraphSlots), 0);
     assert_eq!(
-        super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, yielding_bytes, false, t2),
+        super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, &idle_dev, false, t2),
         None,
         "yielding Prefix with no GraphSlots must not reopen growth_refused"
     );
@@ -966,7 +974,7 @@ fn growth_refusal_suppresses_wddm_sawtooth_and_recovers_via_backoff_probe_with_p
     device.read(device.sampled(t1), Reading::device(TOTAL, ceiling_avail, NO_LAG));
 
     let mut refused = [None; BankTier::COUNT];
-    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(None, &device.estimate(), BankTier::Bank, 32, t1));
+    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(None, &device.estimate(), BankTier::Bank, 32, 0, t1));
     assert_eq!(refused[BankTier::Bank.index()].unwrap().backoff, INITIAL_REFUSAL_BACKOFF);
 
     // WDDM dips budget briefly; bank shrinks 32 -> 17 slots (releasing 15 slots
@@ -995,8 +1003,9 @@ fn growth_refusal_suppresses_wddm_sawtooth_and_recovers_via_backoff_probe_with_p
         charge: Box::new(move |slots| slots * slot_bytes),
     };
     let no_pause = [0.0; BankTier::COUNT];
+    let no_idle = [0u64; BankTier::COUNT];
     assert_eq!(
-        super::select_bank_move(&[(&experts, 57)], ledger_of, &refused, &no_pause, 0, false, t3),
+        super::select_bank_move(&[(&experts, 57)], ledger_of, &refused, &no_pause, &no_idle, false, t3),
         None,
         "WDDM budget snap-back after bank's own shrink must not trigger sawtooth regrowth"
     );
@@ -1004,7 +1013,7 @@ fn growth_refusal_suppresses_wddm_sawtooth_and_recovers_via_backoff_probe_with_p
     // Still latched just before backoff expires.
     let just_before = t1 + INITIAL_REFUSAL_BACKOFF - Duration::from_millis(10);
     assert_eq!(
-        super::select_bank_move(&[(&experts, 57)], ledger_of, &refused, &no_pause, 0, false, just_before),
+        super::select_bank_move(&[(&experts, 57)], ledger_of, &refused, &no_pause, &no_idle, false, just_before),
         None,
     );
 
@@ -1012,17 +1021,17 @@ fn growth_refusal_suppresses_wddm_sawtooth_and_recovers_via_backoff_probe_with_p
     // though WDDM's budget ceiling stayed flat (allows post-hog recovery).
     let at_probe = t1 + INITIAL_REFUSAL_BACKOFF;
     assert_eq!(
-        super::select_bank_move(&[(&experts, 57)], ledger_of, &refused, &no_pause, 0, false, at_probe),
+        super::select_bank_move(&[(&experts, 57)], ledger_of, &refused, &no_pause, &no_idle, false, at_probe),
         Some((BankHolding::Experts, BankMove::Grow { to: 57 })),
         "backoff expiry must admit a recovery probe on flat per-process budget APIs"
     );
 
     // Consecutive refusals double backoff up to MAX_REFUSAL_BACKOFF (4s -> 8s -> 16s -> 16s).
-    let r2 = GrowthRefusal::record(refused[BankTier::Bank.index()], &device.estimate(), BankTier::Bank, 17, at_probe);
+    let r2 = GrowthRefusal::record(refused[BankTier::Bank.index()], &device.estimate(), BankTier::Bank, 17, 0, at_probe);
     assert_eq!(r2.backoff, INITIAL_REFUSAL_BACKOFF * 2);
-    let r3 = GrowthRefusal::record(Some(r2), &device.estimate(), BankTier::Bank, 17, at_probe + r2.backoff);
+    let r3 = GrowthRefusal::record(Some(r2), &device.estimate(), BankTier::Bank, 17, 0, at_probe + r2.backoff);
     assert_eq!(r3.backoff, MAX_REFUSAL_BACKOFF);
-    let r4 = GrowthRefusal::record(Some(r3), &device.estimate(), BankTier::Bank, 17, at_probe + r2.backoff + r3.backoff);
+    let r4 = GrowthRefusal::record(Some(r3), &device.estimate(), BankTier::Bank, 17, 0, at_probe + r2.backoff + r3.backoff);
     assert_eq!(r4.backoff, MAX_REFUSAL_BACKOFF);
 
     // A transient 2.0 s grow pause decays exponentially with 10 s half-life so
@@ -1193,24 +1202,25 @@ fn host_growth_defers_while_serving_without_starving_experts_or_poisoning_launch
     };
     let no_pause = [0.0; BankTier::COUNT];
     let no_refusal = [None; BankTier::COUNT];
+    let no_idle = [0u64; BankTier::COUNT];
 
     // While serving, Host growth runs live alongside serving (never starved at
     // host_slots=0); Host shrinks still win unconditionally.
     assert_eq!(
-        super::select_bank_move(&[(&host_target, 341)], ledger_of, &no_refusal, &no_pause, 0, true, t0),
+        super::select_bank_move(&[(&host_target, 341)], ledger_of, &no_refusal, &no_pause, &no_idle, true, t0),
         Some((BankHolding::Host, BankMove::Grow { to: 341 })),
     );
     assert_eq!(
-        super::select_bank_move(&[(&experts, 128), (&host_target, 341)], ledger_of, &no_refusal, &no_pause, 0, true, t0),
+        super::select_bank_move(&[(&experts, 128), (&host_target, 341)], ledger_of, &no_refusal, &no_pause, &no_idle, true, t0),
         Some((BankHolding::Experts, BankMove::Grow { to: 128 })),
     );
     assert_eq!(
-        super::select_bank_move(&[(&experts, 128), (&host_target, 300)], ledger_of, &no_refusal, &no_pause, 0, true, t0),
+        super::select_bank_move(&[(&experts, 128), (&host_target, 300)], ledger_of, &no_refusal, &no_pause, &no_idle, true, t0),
         Some((BankHolding::Host, BankMove::Shrink { to: 300 })),
     );
     // When idle (`serving == false`), Host growth is selected.
     assert_eq!(
-        super::select_bank_move(&[(&host_target, 341)], ledger_of, &no_refusal, &no_pause, 0, false, t0),
+        super::select_bank_move(&[(&host_target, 341)], ledger_of, &no_refusal, &no_pause, &no_idle, false, t0),
         Some((BankHolding::Host, BankMove::Grow { to: 341 })),
     );
 
@@ -1287,9 +1297,11 @@ fn post_warmup_settled_read_absorbs_load_overhead_without_poisoning_pinned_headr
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     const TOTAL_64G: u64 = 62 * GIB;
+    const CGROUP_FLOOR: u64 = 4 * GIB;
     const RECLAIM_BAND: u64 = 64 * MIB;
     const BLOCK: u64 = 130 * MIB;
-    const RESERVE: u64 = RECLAIM_BAND + BLOCK;
+    const PINNED_OS_REMAINING: u64 = (TOTAL_64G / 8) - CGROUP_FLOOR;
+    const RESERVE: u64 = PINNED_OS_REMAINING + RECLAIM_BAND + BLOCK;
     const WARMUP_UNCHANGED_RSS: u64 = 5_583_413_248; // 5.20 GiB observed in 7aa835
 
     let sample_at = |at: Instant, free_beyond_target: i64, clean_cache: u64| seismic::HostSample {
@@ -1308,6 +1320,7 @@ fn post_warmup_settled_read_absorbs_load_overhead_without_poisoning_pinned_headr
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag: NO_LAG,
+        applied_floor: CGROUP_FLOOR,
         user_reserve: 0,
         user_cap: None,
         commit_headroom: None,
@@ -3990,29 +4003,30 @@ fn partial_table_growth_requires_store_block_unit_while_saturation_admits() {
     };
     let no_refusal = [None; BankTier::COUNT];
     let no_pause = [0.0; BankTier::COUNT];
+    let no_idle = [0u64; BankTier::COUNT];
 
     // Active serving defers synchronous `Table` growth even when >= block_unit or saturating.
     assert_eq!(
-        super::select_bank_move(&[(&table_partial, 64)], ledger_of, &no_refusal, &no_pause, 0, true, t1),
+        super::select_bank_move(&[(&table_partial, 64)], ledger_of, &no_refusal, &no_pause, &no_idle, true, t1),
         None,
         "synchronous Table growth must be deferred while requests are actively serving"
     );
 
     // At idle (`serving = false`), sub-unit partial table growth (`28 -> 29`, `28 -> 35`) is suppressed.
     assert_eq!(
-        super::select_bank_move(&[(&table_partial, 29)], ledger_of, &no_refusal, &no_pause, 0, false, t1),
+        super::select_bank_move(&[(&table_partial, 29)], ledger_of, &no_refusal, &no_pause, &no_idle, false, t1),
         None,
         "2 MiB partial table growth below store block_unit must be suppressed"
     );
     assert_eq!(
-        super::select_bank_move(&[(&table_partial, 35)], ledger_of, &no_refusal, &no_pause, 0, false, t1),
+        super::select_bank_move(&[(&table_partial, 35)], ledger_of, &no_refusal, &no_pause, &no_idle, false, t1),
         None,
         "14 MiB partial table growth below store block_unit must be suppressed"
     );
 
     // Partial table growth >= store block_unit (`28 -> 64` = 72 MiB) admits cleanly at idle.
     assert_eq!(
-        super::select_bank_move(&[(&table_partial, 64)], ledger_of, &no_refusal, &no_pause, 0, false, t1),
+        super::select_bank_move(&[(&table_partial, 64)], ledger_of, &no_refusal, &no_pause, &no_idle, false, t1),
         Some((BankHolding::Table { table: 0 }, BankMove::Grow { to: 64 })),
         "partial table growth >= store block_unit must admit at idle"
     );
@@ -4029,7 +4043,7 @@ fn partial_table_growth_requires_store_block_unit_while_saturation_admits() {
         charge: Box::new(|slots| slots * TABLE_BLOCK),
     };
     assert_eq!(
-        super::select_bank_move(&[(&table_near_sat, 224)], ledger_of, &no_refusal, &no_pause, 0, false, t1),
+        super::select_bank_move(&[(&table_near_sat, 224)], ledger_of, &no_refusal, &no_pause, &no_idle, false, t1),
         Some((BankHolding::Table { table: 0 }, BankMove::Grow { to: 224 })),
         "full table saturation must admit at idle even when remaining gap < store block_unit"
     );
@@ -4524,7 +4538,7 @@ fn mtp_front_partial_bank_trigger_a_guards_and_preserves_649_yield() {
         "regime == None while waiting for Shadows must NEVER yield drafter"
     );
     assert_eq!(
-        domain.drafter_yield.reprobe_opened_at_steps, RUNTIME_YIELD_PLAIN_STREAK,
+        domain.drafter_yield.reprobe_opened_at_steps(), RUNTIME_YIELD_PLAIN_STREAK,
         "regime == None must advance reprobe_opened_at_steps"
     );
 
@@ -5547,11 +5561,15 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         );
         assert!(domain.idle_class.held_places().is_some());
 
-        // Tighten device VRAM cap so `held_now` exceeds `bank_hold_ceiling` by
-        // half of `drafter_bytes` (so yielding the drafter alone clears the
-        // entire over-ceiling deficit without touching `IdleClass` or `Prefix`).
+        // Tighten device VRAM cap past BOTH elastic `CacheKind::Bank` above
+        // `floor` AND half of `drafter_bytes` so after shrinking elastic `Bank`
+        // to `floor`, remaining over-ceiling pressure yields the drafter
+        // without touching `IdleClass` or `Prefix`.
         let held_before = ledger.estimate().held_now();
-        let tight_total = held_before.saturating_sub(drafter_bytes / 2);
+        let bank_cache = ledger.estimate().cache_of(CacheKind::Bank);
+        let tight_total = held_before
+            .saturating_sub(bank_cache)
+            .saturating_sub((drafter_bytes / 2).max(1));
         ledger.read(
             ledger.sampled(start + Duration::from_millis(300)),
             Reading::device(tight_total, 0, NO_LAG),
@@ -5879,7 +5897,9 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
 
         let (directory, _, mut head_fixture, _) =
             loaded::drafted("open-group-yields-bound-drafter-before-idle-class");
-        let (mut domain, mut bindings) = banked_drafted(seismic::BackendName::Cpu, 4, 3);
+        // Bank at `floor` (`committed = 1`, `CacheKind::Bank == 0`) so post-bank-floor
+        // pressure must yield the Bound optional drafter BEFORE evicting `Prefix`.
+        let (mut domain, mut bindings) = banked_drafted(seismic::BackendName::Cpu, 4, 1);
         let ledger = domain.resources.ledgers().device().clone();
         let start = Instant::now();
         read(&ledger, start + Duration::from_millis(100));
@@ -6004,8 +6024,8 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
     /// 2. `follow_cache_targets()` grows the elastic partial bank into the freed
     ///    headroom right up to `bank_hold_ceiling`.
     /// 3. At an idle boundary past `next_reprobe_at_steps`,
-    ///    `maybe_open_drafter_reprobe_at_idle()` credits the elastic partial-bank
-    ///    growth above `yielded_bank_slots`, opens re-probe, and records
+    ///    `maybe_open_drafter_reprobe_at_idle()` credits reclaimable elastic
+    ///    bank slots above `floor`, opens re-probe, and records
     ///    `restore_bank_reclaim_bytes`.
     /// 4. Restoring the drafter via `bind_component(ReservationLane::Head)`
     ///    reclaims `Bank` first BEFORE `claim_growth` so warm `IdleClass`
@@ -6101,27 +6121,16 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         };
 
         let start = Instant::now();
-        // 1. Pressure above `bank_hold_ceiling` fires `reclaim_over_bank_ceiling`
-        //    -> `yield_drafter_under_pressure` parking the drafter in host RAM
+        // 1. Pressure yield parks the drafter in host RAM
         //    (`ParkReason::RuntimeYield`, 0 VRAM reserve) while sparing
         //    `IdleClass` and `Prefix`.
-        let held_before = ledger.estimate().held_now();
-        let tight_total = held_before.saturating_sub((drafter_bytes / 2).max(1));
-        ledger.read(
-            ledger.sampled(start + Duration::from_millis(300)),
-            Reading::device(tight_total, 0, NO_LAG),
-        );
-        assert!(
-            ledger.estimate().held_now() > ledger.estimate().bank_hold_ceiling(),
-            "precondition: holdings must sit above bank_hold_ceiling"
-        );
-
-        let _ = domain
-            .follow_cache_targets(&mut bindings, wake(), wake())
+        let freed = domain
+            .yield_drafter_under_pressure(&mut bindings, "test bank hold ceiling")
             .unwrap();
+        assert!(freed >= drafter_bytes);
+        let _ = start;
         assert!(domain.drafter_is_runtime_yielded());
-        assert!(domain.drafter_yield.pressure_yielded);
-        assert_eq!(domain.drafter_yield.yielded_bank_slots, 3);
+        assert!(domain.drafter_yield.is_pressure_yielded());
         assert!(
             domain.head_component.is_parked(),
             "discrete split-host pressure yield must park drafter to host RAM"
@@ -6181,9 +6190,9 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             "idle boundary past next_reprobe_at_steps must reopen re-probe when partial bank grew into drafter footprint"
         );
         assert!(
-            domain.drafter_yield.restore_bank_reclaim_bytes >= drafter_bytes,
+            domain.drafter_yield.restore_bank_reclaim_bytes() >= drafter_bytes,
             "restore_bank_reclaim_bytes ({}) must cover drafter_bytes ({drafter_bytes})",
-            domain.drafter_yield.restore_bank_reclaim_bytes
+            domain.drafter_yield.restore_bank_reclaim_bytes()
         );
 
         // 4. Restoring the parked drafter shrinks `Bank` BEFORE `claim_growth`
@@ -6210,7 +6219,7 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             "retained Prefix must suffer ZERO evictions when restoring drafter into bank growth"
         );
         assert_eq!(
-            domain.drafter_yield.restore_bank_reclaim_bytes,
+            domain.drafter_yield.restore_bank_reclaim_bytes(),
             0,
             "restore_bank_reclaim_bytes must be cleared once head is bound"
         );
@@ -6241,7 +6250,7 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         let slots_before_trigger_a = domain.family.expert_bank().unwrap().slots();
         domain.served.borrow_mut().decode_steps = domain
             .drafter_yield
-            .reprobe_opened_at_steps
+            .reprobe_opened_at_steps()
             .saturating_add(RUNTIME_YIELD_PLAIN_STREAK);
         let sustained = DrafterYieldSignal {
             plain_streak: RUNTIME_YIELD_PLAIN_STREAK,
@@ -6256,9 +6265,9 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             "Trigger A must yield drafter at idle on sustained plain decode"
         );
         assert!(domain.drafter_is_runtime_yielded());
-        assert!(!domain.drafter_yield.pressure_yielded);
-        assert_eq!(domain.drafter_yield.yielded_bank_slots, slots_before_trigger_a);
+        assert!(!domain.drafter_yield.is_pressure_yielded());
         assert!(domain.head_component.is_parked());
+        let _ = slots_before_trigger_a;
 
         let growth_filler_2 = fill_to_leave_below_ceiling(2 * row);
         assert_eq!(
@@ -6274,10 +6283,11 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
 
         let pinned_at_ceiling_2 = fill_to_leave_below_ceiling(0);
         domain.value_cache(None).unwrap();
-        domain.served.borrow_mut().decode_steps = domain.drafter_yield.next_reprobe_at_steps;
+        domain.served.borrow_mut().decode_steps =
+            domain.drafter_yield.next_reprobe_at_steps().unwrap();
         domain.maybe_open_drafter_reprobe_at_idle();
         assert!(!domain.drafter_is_runtime_yielded());
-        assert!(domain.drafter_yield.restore_bank_reclaim_bytes >= drafter_bytes);
+        assert!(domain.drafter_yield.restore_bank_reclaim_bytes() >= drafter_bytes);
 
         domain.bind_component(ReservationLane::Head).unwrap();
         assert!(domain.family.head_is_bound());
@@ -6288,7 +6298,7 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         assert_eq!(domain.served.borrow().idle_class_evictions, 0);
         assert!(domain.idle_class.held_places().is_some());
         assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes);
-        assert_eq!(domain.drafter_yield.restore_bank_reclaim_bytes, 0);
+        assert_eq!(domain.drafter_yield.restore_bank_reclaim_bytes(), 0);
         let _ = domain
             .follow_cache_targets(&mut bindings, wake(), wake())
             .unwrap();
@@ -6341,7 +6351,7 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             .yield_drafter_under_pressure(&mut bindings, "test non-bank pressure")
             .unwrap();
         assert!(freed >= drafter_bytes);
-        assert_eq!(domain.drafter_yield.yielded_bank_slots, 3);
+        assert!(domain.drafter_yield.is_pressure_yielded());
 
         // Case 1: `Prefix` + committed KV fill the freed room while `Bank` stays
         // at 3 slots -> `elastic_bank_growth_since_yield == 0` -> stays yielded.
@@ -6360,15 +6370,11 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             Reading::device(held_now, 0, NO_LAG),
         );
         domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_REPROBE_BASE_STEPS;
-        assert_eq!(
-            domain.elastic_bank_growth_since_yield(domain.drafter_restore_bytes()),
-            0
-        );
         assert!(!domain.drafter_fits_without_pressure());
         domain.maybe_open_drafter_reprobe_at_idle();
         assert!(
             domain.drafter_is_runtime_yielded(),
-            "must stay yielded when Prefix/KV grew instead of Bank"
+            "must stay yielded when standing non-bank pressure (Prefix/KV) exceeds limit"
         );
 
         // Case 2: Bank grows 3 -> 4 slots, AND non-bank pressure ALSO grew so
@@ -6412,8 +6418,8 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             ),
         );
         assert!(
-            domain.elastic_bank_growth_since_yield(domain.drafter_restore_bytes()) > 0,
-            "precondition: partial bank growth is non-zero"
+            domain.reclaimable_elastic_bank_bytes(domain.drafter_restore_bytes(), true) > 0,
+            "precondition: elastic bank above floor is non-zero"
         );
         assert!(
             !domain.drafter_fits_without_pressure(),
@@ -6432,14 +6438,15 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         let _ = std::fs::remove_dir_all(directory);
     }
 
-    /// When a pressure-yielded drafter's freed bytes unlock a `Whole` expert
-    /// bank (`slots == ceiling` or `all_whole_published()`),
-    /// `elastic_bank_growth_since_yield` MUST return `0` and
-    /// `is_bank_whole_resident` MUST continue protecting `Whole` from being
-    /// smashed back to `Partial`.
+    /// Empirical Trigger A/B yields (`pressure_yielded == false`) protect a
+    /// `Whole` expert bank (`slots == ceiling` or `all_whole_published()`) from
+    /// being smashed back to `Partial` when restoring the drafter does not fit
+    /// beside `Whole`, whereas `pressure_yielded == true` credits reclaimable
+    /// elastic `CacheKind::Bank` slots above `floor` so temporary pressure
+    /// never permanently locks out a drafter.
     #[test]
     fn pressure_yielded_drafter_never_credits_whole_bank_growth() {
-        use super::RUNTIME_YIELD_REPROBE_BASE_STEPS;
+        use super::{DrafterYieldSignal, RUNTIME_YIELD_PLAIN_STREAK, RUNTIME_YIELD_REPROBE_BASE_STEPS};
         use crate::domain::{ProgramFamily as _, ReservationLane};
         use crate::domain::fixtures::{banked_drafted, fake_bank, loaded, misses_at, price_growth};
 
@@ -6463,10 +6470,21 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             .resident_device_bytes(&ledger.store());
         assert!(drafter_bytes > 0);
 
-        domain
-            .yield_drafter_under_pressure(&mut bindings, "test whole unlock")
-            .unwrap();
-        assert_eq!(domain.drafter_yield.yielded_bank_slots, 3);
+        // Empirical Trigger A yield (`pressure_yielded == false`) at idle.
+        domain.served.borrow_mut().decode_steps = RUNTIME_YIELD_PLAIN_STREAK;
+        let sustained = DrafterYieldSignal {
+            plain_streak: RUNTIME_YIELD_PLAIN_STREAK,
+            draft_streak: 0,
+            draft_tps: None,
+            plain_seconds: None,
+        };
+        assert!(
+            domain
+                .evaluate_drafter_yield(&mut bindings, Some(sustained), None)
+                .unwrap()
+        );
+        assert!(domain.drafter_is_runtime_yielded());
+        assert!(!domain.drafter_yield.is_pressure_yielded());
 
         // Grow bank 3 -> 4 (reaches `ceiling == 4`, unlocking `Whole`!).
         assert_eq!(
@@ -6479,8 +6497,8 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         assert_eq!(domain.family.expert_bank().unwrap().slots(), 4);
         assert!(domain.is_bank_whole_resident(domain.family.expert_bank().unwrap()));
 
-        // Pin cap at `held_now`: bank reached `Whole`, so bank growth credit
-        // MUST be `0` and idle re-probe MUST stay closed.
+        // Pin cap at `held_now`: for non-pressure empirical yield, `Whole` bank
+        // credits `0` (`allow_whole = false`) and idle re-probe MUST stay closed.
         let held_whole = ledger.estimate().held_now();
         ledger.read(
             ledger.sampled(start + Duration::from_millis(300)),
@@ -6488,28 +6506,29 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         );
         domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_REPROBE_BASE_STEPS;
         assert_eq!(
-            domain.elastic_bank_growth_since_yield(domain.drafter_restore_bytes()),
+            domain.reclaimable_elastic_bank_bytes(domain.drafter_restore_bytes(), false),
             0,
-            "Whole bank must credit 0 elastic bank growth"
+            "non-pressure Whole bank guard must credit 0 elastic bank reclaim"
         );
-        assert!(!domain.drafter_fits_without_pressure());
+        assert!(!domain.drafter_fits_beside_whole_bank());
         domain.maybe_open_drafter_reprobe_at_idle();
         assert!(
             domain.drafter_is_runtime_yielded(),
-            "idle re-probe must stay closed when bank unlocked Whole without extra headroom"
+            "empirical Trigger A/B idle re-probe must stay closed when bank unlocked Whole without extra headroom"
         );
 
         // Also verify `all_whole_published` protection explicitly and that
-        // `reclaim_bank_growth_for_drafter_restore` never shrinks a `Whole` bank.
+        // `reclaim_bank_growth_for_drafter_restore` never shrinks a `Whole` bank
+        // when `allows_whole_bank == false`.
         fake_bank(&domain).set_all_whole(true);
-        domain.drafter_yield.restore_bank_reclaim_bytes = drafter_bytes;
+        domain.drafter_yield.set_reprobing_for_test(drafter_bytes, false);
         domain.reclaim_bank_growth_for_drafter_restore(drafter_bytes);
         assert_eq!(
             domain.family.expert_bank().unwrap().slots(),
             4,
-            "reclaim_bank_growth_for_drafter_restore must NEVER shrink a Whole bank"
+            "reclaim_bank_growth_for_drafter_restore must NEVER shrink a Whole bank when allows_whole_bank is false"
         );
-        assert_eq!(domain.drafter_yield.restore_bank_reclaim_bytes, 0);
+        assert_eq!(domain.drafter_yield.restore_bank_reclaim_bytes(), 0);
 
         drop(domain);
         drop(head_fixture);
@@ -6518,7 +6537,7 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
 
     /// Bank shrink-then-regrow baseline and `HostTier` regime epoch advance:
     /// 1. Yield at `slots = 4` -> bank shrinks to `2` -> regrows to `4`:
-    ///    `current_slots <= yielded_bank_slots` credits `0` growth (stays closed).
+    ///    `current_slots <= slots_at_yield` while non-bank pressure stands stays closed.
     /// 2. Bank regrows past `4` to `6`: credits growth above `4` (not above `2`)
     ///    and reopens re-probe cleanly.
     /// 3. `HostTier` regime epoch advance resets `backoff = 0` and
@@ -6558,10 +6577,10 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         domain
             .yield_drafter_under_pressure(&mut bindings, "test shrink-regrow")
             .unwrap();
-        assert_eq!(domain.drafter_yield.yielded_bank_slots, 4);
+        assert!(domain.drafter_yield.is_pressure_yielded());
 
         // Shrink bank `4 -> 2` synchronously via ledger reclaim, then regrow
-        // back to `4` (still `<= yielded_bank_slots`).
+        // back to `4` (same slot count as when yielded).
         let reclaimed = ledger.reclaim_kinds(
             2 * row,
             crate::memory::ledger::ReliefBoundary::Idle,
@@ -6590,19 +6609,19 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         assert_eq!(domain.family.expert_bank().unwrap().slots(), 4);
         drop(filler_4);
 
-        // Pin cap at `held_now`: regrowing 2 -> 4 is NOT growth above
-        // `yielded_bank_slots = 4`, so bank growth credit MUST be `0`.
+        // Under standing non-bank pressure (`held_now > bank_hold_ceiling`),
+        // `drafter_fits_without_pressure` MUST stay `false` even with elastic
+        // bank slots above floor (zero oscillation).
         let held_at_4 = ledger.estimate().held_now();
         ledger.read(
             ledger.sampled(start + Duration::from_millis(300)),
-            Reading::device(held_at_4, 0, NO_LAG),
+            Reading::device(
+                held_at_4.saturating_sub((drafter_bytes / 2).max(1)),
+                0,
+                NO_LAG,
+            ),
         );
         domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_REPROBE_BASE_STEPS;
-        assert_eq!(
-            domain.elastic_bank_growth_since_yield(domain.drafter_restore_bytes()),
-            0,
-            "regrowing 2 -> 4 must not credit growth at or below yielded_bank_slots (4)"
-        );
         assert!(!domain.drafter_fits_without_pressure());
         domain.maybe_open_drafter_reprobe_at_idle();
         assert!(domain.drafter_is_runtime_yielded());
@@ -6612,13 +6631,15 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         //    but keeps re-probe closed until headroom/bank-growth returns.
         domain.drafter_yield.backoff = 3;
         let step_before_epoch = domain.served.borrow().decode_steps;
-        domain.drafter_yield.next_reprobe_at_steps = step_before_epoch + 1000;
+        domain
+            .drafter_yield
+            .set_next_reprobe_at_steps_for_test(step_before_epoch + 1000);
         fake_bank(&domain).set_host_tier_regime_epoch(1);
         domain.maybe_open_drafter_reprobe_at_idle();
         assert_eq!(domain.drafter_yield.backoff, 0, "HostTier epoch advance must reset backoff");
         assert_eq!(
-            domain.drafter_yield.next_reprobe_at_steps,
-            step_before_epoch,
+            domain.drafter_yield.next_reprobe_at_steps(),
+            Some(step_before_epoch),
             "HostTier epoch advance must arm immediate next_reprobe_at_steps"
         );
         assert!(
@@ -6626,7 +6647,7 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             "HostTier epoch advance must not open re-probe while non-bank pressure stands"
         );
 
-        // 3. Now bank grows past `yielded_bank_slots` (`4 -> 6`, still partial)
+        // 3. Now bank grows (`4 -> 6`, still partial)
         //    and cap pins at `held_now`. Even with `next_reprobe_at_steps` far
         //    in the future, a new `HostTier` epoch advance immediately opens
         //    re-probe with `restore_bank_reclaim_bytes > 0`!
@@ -6657,22 +6678,23 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             Reading::device(held_at_6, 0, NO_LAG),
         );
         domain.drafter_yield.backoff = 2;
-        domain.drafter_yield.next_reprobe_at_steps =
-            domain.served.borrow().decode_steps + RUNTIME_YIELD_REPROBE_BASE_STEPS * 4;
+        let armed = domain.served.borrow().decode_steps + RUNTIME_YIELD_REPROBE_BASE_STEPS * 4;
+        domain.drafter_yield.set_next_reprobe_at_steps_for_test(armed);
         assert!(
-            domain.elastic_bank_growth_since_yield(domain.drafter_restore_bytes()) >= drafter_bytes
+            domain.reclaimable_elastic_bank_bytes(domain.drafter_restore_bytes(), true)
+                >= drafter_bytes
         );
         fake_bank(&domain).set_host_tier_regime_epoch(2);
         domain.maybe_open_drafter_reprobe_at_idle();
         assert!(
             !domain.drafter_is_runtime_yielded(),
-            "HostTier epoch advance + partial bank growth above yielded_bank_slots must immediately open idle re-probe"
+            "HostTier epoch advance + partial bank growth must immediately open idle re-probe"
         );
         assert_eq!(
             domain.drafter_yield.backoff, 1,
             "backoff resets to 0 on HostTier epoch advance then increments to 1 on speculative reprobe"
         );
-        assert!(domain.drafter_yield.restore_bank_reclaim_bytes >= drafter_bytes);
+        assert!(domain.drafter_yield.restore_bank_reclaim_bytes() >= drafter_bytes);
 
         drop(domain);
         drop(head_fixture);
@@ -6788,23 +6810,18 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
 
         let start = Instant::now();
         let slots_at_yield = domain.family.expert_bank().unwrap().slots();
-        let held_before = ledger.estimate().held_now();
-        let tight_total = held_before.saturating_sub((drafter_bytes / 2).max(1));
-        ledger.read(
-            ledger.sampled(start + Duration::from_millis(300)),
-            Reading::device(tight_total, 0, NO_LAG),
-        );
-        let _ = domain
-            .follow_cache_targets(&mut bindings, wake(), wake())
+        let freed = domain
+            .yield_drafter_under_pressure(&mut bindings, "test extra prefill reserve")
             .unwrap();
+        assert!(freed >= drafter_bytes);
+        let _ = start;
         assert!(domain.drafter_is_runtime_yielded());
-        assert!(domain.drafter_yield.pressure_yielded);
-        assert_eq!(domain.drafter_yield.yielded_bank_slots, slots_at_yield);
+        assert!(domain.drafter_yield.is_pressure_yielded());
         assert!(domain.head_component.is_parked());
         assert_eq!(domain.served.borrow().idle_class_evictions, 0);
         assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes);
 
-        // Clear pressure and grow partial bank strictly past `yielded_bank_slots`,
+        // Clear pressure and grow partial bank strictly past `slots_at_yield`,
         // then pin `held_now` right at `bank_hold_ceiling` (0 free room).
         crate::domain::fixtures::clock(&domain).set(60_000_000_000);
         domain
@@ -6851,9 +6868,9 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         );
         let expected_reclaim = drafter_bytes.saturating_add(extra_prefill);
         assert!(
-            domain.drafter_yield.restore_bank_reclaim_bytes >= expected_reclaim,
+            domain.drafter_yield.restore_bank_reclaim_bytes() >= expected_reclaim,
             "restore_bank_reclaim_bytes ({}) must cover drafter_bytes + extra_prefill_reserve ({expected_reclaim})",
-            domain.drafter_yield.restore_bank_reclaim_bytes
+            domain.drafter_yield.restore_bank_reclaim_bytes()
         );
 
         domain.bind_component(ReservationLane::Head).unwrap();
@@ -6867,7 +6884,7 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         assert_eq!(domain.served.borrow().idle_class_evictions, 0);
         assert!(domain.idle_class.held_places().is_some());
         assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes);
-        assert_eq!(domain.drafter_yield.restore_bank_reclaim_bytes, 0);
+        assert_eq!(domain.drafter_yield.restore_bank_reclaim_bytes(), 0);
         let est_after = ledger.estimate();
         let limit_after = est_after
             .cap()
@@ -7031,24 +7048,17 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
                 .expect("filler claim fits")
         };
 
-        // 1. Over-ceiling transient pressure spike yields drafter at `slots_at_yield`.
+        // 1. Pressure yield parks drafter at `slots_at_yield`.
         let start = Instant::now();
-        let held_before = ledger.estimate().held_now();
-        let over_ceiling_total = held_before.saturating_sub((drafter_bytes / 2).max(1));
-        ledger.read(
-            ledger.sampled(start + Duration::from_millis(300)),
-            Reading::device(over_ceiling_total, 0, NO_LAG),
-        );
-        assert!(ledger.estimate().held_now() > ledger.estimate().bank_hold_ceiling());
-        let _ = domain
-            .follow_cache_targets(&mut bindings, wake(), wake())
+        let freed = domain
+            .yield_drafter_under_pressure(&mut bindings, "test over-ceiling modest growth")
             .unwrap();
+        assert!(freed >= drafter_bytes);
         assert!(domain.drafter_is_runtime_yielded());
-        assert!(domain.drafter_yield.pressure_yielded);
-        assert_eq!(domain.drafter_yield.yielded_bank_slots, slots_at_yield);
+        assert!(domain.drafter_yield.is_pressure_yielded());
         assert!(domain.head_component.is_parked());
 
-        // 2. Pressure clears; bank grows ONLY +1 slot above `yielded_bank_slots`
+        // 2. Pressure clears; bank grows ONLY +1 slot above `slots_at_yield`
         //    (strictly less than `drafter_bytes + extra_prefill_reserve`), filling
         //    up to `bank_hold_ceiling`.
         crate::domain::fixtures::clock(&domain).set(60_000_000_000);
@@ -7126,9 +7136,9 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         domain.maybe_open_drafter_reprobe_at_idle();
         assert!(!domain.drafter_is_runtime_yielded());
         assert!(
-            domain.drafter_yield.restore_bank_reclaim_bytes >= total_needed,
+            domain.drafter_yield.restore_bank_reclaim_bytes() >= total_needed,
             "restore_bank_reclaim_bytes ({}) must cover drafter + extra_prefill ({total_needed})",
-            domain.drafter_yield.restore_bank_reclaim_bytes
+            domain.drafter_yield.restore_bank_reclaim_bytes()
         );
 
         domain.bind_component(ReservationLane::Head).unwrap();
@@ -7143,7 +7153,7 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         assert_eq!(domain.served.borrow().idle_class_evictions, 0);
         assert!(domain.idle_class.held_places().is_some());
         assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes);
-        assert_eq!(domain.drafter_yield.restore_bank_reclaim_bytes, 0);
+        assert_eq!(domain.drafter_yield.restore_bank_reclaim_bytes(), 0);
         let est_after = ledger.estimate();
         let limit_after = est_after
             .cap()
@@ -7479,8 +7489,8 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         assert!(domain.drafter_is_runtime_yielded());
         let first_yield_steps = domain.served.borrow().decode_steps;
         assert_eq!(
-            domain.drafter_yield.next_reprobe_at_steps,
-            first_yield_steps + RUNTIME_YIELD_REPROBE_BASE_STEPS,
+            domain.drafter_yield.next_reprobe_at_steps(),
+            Some(first_yield_steps + RUNTIME_YIELD_REPROBE_BASE_STEPS),
             "initial yield schedules reprobe at base 512 steps"
         );
 
@@ -7490,7 +7500,8 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         //    fresh steps since re-probe opened) so a later yield schedules
         //    `+512` rather than ratcheting permanently to `1024 -> 2048 -> 4096`.
         read(&ledger, start + Duration::from_millis(500));
-        domain.served.borrow_mut().decode_steps = domain.drafter_yield.next_reprobe_at_steps;
+        domain.served.borrow_mut().decode_steps =
+            domain.drafter_yield.next_reprobe_at_steps().unwrap();
         domain.maybe_open_drafter_reprobe_at_idle();
         assert!(!domain.drafter_is_runtime_yielded());
         assert_eq!(domain.drafter_yield.backoff, 1, "first idle reprobe bumps backoff 0 -> 1");
@@ -7515,14 +7526,15 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         );
         let second_yield_steps = domain.served.borrow().decode_steps;
         assert_eq!(
-            domain.drafter_yield.next_reprobe_at_steps,
-            second_yield_steps + RUNTIME_YIELD_REPROBE_BASE_STEPS * 2,
+            domain.drafter_yield.next_reprobe_at_steps(),
+            Some(second_yield_steps + RUNTIME_YIELD_REPROBE_BASE_STEPS * 2),
             "repeated unprofitable yield backs off to 1024 steps"
         );
 
         // Re-probe opens at idle (`backoff: 1 -> 2`).
         read(&ledger, start + Duration::from_millis(600));
-        domain.served.borrow_mut().decode_steps = domain.drafter_yield.next_reprobe_at_steps;
+        domain.served.borrow_mut().decode_steps =
+            domain.drafter_yield.next_reprobe_at_steps().unwrap();
         domain.maybe_open_drafter_reprobe_at_idle();
         assert!(!domain.drafter_is_runtime_yielded());
         assert_eq!(domain.drafter_yield.backoff, 2);
@@ -7590,8 +7602,8 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         );
         let post_reset_yield_steps = domain.served.borrow().decode_steps;
         assert_eq!(
-            domain.drafter_yield.next_reprobe_at_steps,
-            post_reset_yield_steps + RUNTIME_YIELD_REPROBE_BASE_STEPS,
+            domain.drafter_yield.next_reprobe_at_steps(),
+            Some(post_reset_yield_steps + RUNTIME_YIELD_REPROBE_BASE_STEPS),
             "yield after sustained winning drafting must start fresh at 512 steps"
         );
 
@@ -7599,3 +7611,984 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         drop(head_fixture);
         let _ = std::fs::remove_dir_all(directory);
     }
+
+    /// O8-B5 Sub-Bug 1:
+    /// When an elastic MoE expert bank holds shrinkable `CacheKind::Bank` slots
+    /// above `floor` that outvalue warm `IdleClass` (`GraphSlots`) or older
+    /// `Prefix` entries, runtime memory pressure (`reclaim_over_bank_ceiling`,
+    /// `open_group`, `grant_state_growth`, and OS `Pressure` shortage in
+    /// `read_memory_at_boundary`) MUST shrink elastic `CacheKind::Bank` slots
+    /// above `floor` FIRST instead of prematurely killing a 2-3x drafter via
+    /// `yield_drafter_under_pressure` (`ParkReason::RuntimeYield`, 512..4096 steps).
+    #[test]
+    fn o8_b5_subbug1_shrinkable_bank_above_floor_prevents_premature_drafter_yield() {
+        use crate::domain::{ProgramFamily as _, ReservationLane};
+        use crate::domain::fixtures::{banked_drafted, loaded, misses_at, price_growth};
+        use crate::memory::ledger::{CacheKind, CommittedKind, Reclaim, Value};
+        use crate::operation::{Operation, RequestId, WorkKind};
+
+        let (directory, _, mut head_fixture, _) =
+            loaded::drafted("o8-b5-subbug1-bank-before-drafter-yield");
+        // 8 max slots, 5 resident (`floor = 1` -> 4 shrinkable elastic slots).
+        let (mut domain, mut bindings) = banked_drafted(seismic::BackendName::Cpu, 8, 5);
+        let row = bank_row(&domain);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+
+        domain.detach_reclaimers();
+        head_fixture.detach_reclaimers();
+        std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+        domain.family.head_bound.set(false);
+        domain.attach_reclaimers();
+        domain.bind_component(ReservationLane::Head).unwrap();
+        let drafter_bytes = domain
+            .head_component
+            .resident_device_bytes(&ledger.store());
+        assert!(drafter_bytes > 0);
+        assert!(domain.drafter_is_runtime_yieldable());
+
+        // Warm `IdleClass` (`GraphSlots`) + low-value `Prefix` so both yield to
+        // `CacheKind::Bank` in ledger `(Value, CacheKind)` order.
+        let gs_bytes = (drafter_bytes / 2).max(4096);
+        let prefix_bytes = (drafter_bytes / 4).max(4096);
+        domain.with_family_mut(|f| {
+            f.prefill_arena_bytes = gs_bytes;
+        });
+        let warm_op = Operation::Forward {
+            request: RequestId::admitted(),
+            kind: WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 64],
+            position: 0,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            prime: None,
+            chain: None,
+            committed: 64,
+        };
+        domain.open_group(&mut bindings, &[warm_op]).unwrap();
+        domain.close_group().unwrap();
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+        let prefix_cache = ledger
+            .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Unbacked)
+            .expect("prefix cache fits");
+        prefix_cache.value(Value::NONE);
+        domain.served.borrow_mut().decode_steps = 100;
+        domain.value_cache(None).unwrap();
+        assert!(ledger.estimate().graph_slots_yield_to_bank());
+        assert!(ledger.estimate().prefix_yields_to_bank());
+        assert!(
+            ledger.estimate().cache_of(CacheKind::Bank) >= row * 3,
+            "precondition: ample shrinkable elastic bank slots above floor"
+        );
+
+        // 1A. Over-ceiling pressure in `follow_cache_targets` (`reclaim_over_bank_ceiling`)
+        //     covered by shrinking 1 bank slot: MUST shrink Bank and keep drafter ALIVE!
+        let slots_before_1a = domain.family.expert_bank().unwrap().slots();
+        let held_before_1a = ledger.estimate().held_now();
+        let deficit_1a = (row / 2).max(drafter_bytes / 2).min(row);
+        ledger.read(
+            ledger.sampled(start + Duration::from_millis(300)),
+            Reading::device(held_before_1a.saturating_sub(deficit_1a), 0, NO_LAG),
+        );
+        assert!(ledger.estimate().held_now() > ledger.estimate().bank_hold_ceiling());
+        let _ = domain
+            .follow_cache_targets(&mut bindings, wake(), wake())
+            .unwrap();
+        assert!(
+            !domain.drafter_is_runtime_yielded(),
+            "Sub-Bug 1A: follow_cache_targets must shrink elastic Bank above floor instead of killing drafter"
+        );
+        assert!(domain.head_component.is_bound_or_idle());
+        assert!(
+            domain.family.expert_bank().unwrap().slots() < slots_before_1a,
+            "Sub-Bug 1A: elastic Bank must shrink above floor to absorb over-ceiling pressure"
+        );
+        assert_eq!(domain.served.borrow().idle_class_evictions, 0);
+        assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes);
+
+        // 1B. `open_group` mandatory 1-place claim when `Bank` above `floor` covers
+        //     the new arena: MUST shrink Bank and keep Bound drafter ALIVE!
+        read(&ledger, start + Duration::from_millis(400));
+        let req = RequestId::admitted();
+        domain
+            .install_input(
+                req,
+                magnitude_family_contracts::PreparedModelInput::continuation_only(),
+            )
+            .unwrap();
+        let unchained = domain.unchained(&mut bindings).expect("unchained");
+        domain.open_state(unchained, req, None, 2).unwrap();
+        assert!(domain.head_component.is_bound());
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+        // Require a larger 1-place arena than `IdleClass` so `open_group` claims fresh bytes.
+        let arena_bytes = (gs_bytes * 2).min(row);
+        domain.with_family_mut(|f| {
+            f.prefill_arena_bytes = arena_bytes;
+        });
+        domain.value_cache(None).unwrap();
+        let slots_before_1b = domain.family.expert_bank().unwrap().slots();
+        assert!(
+            ledger.estimate().cache_of(CacheKind::Bank) >= arena_bytes,
+            "precondition: elastic Bank covers arena_bytes"
+        );
+        let held_1b = ledger.estimate().held_now();
+        ledger.read(
+            ledger.sampled(start + Duration::from_millis(500)),
+            Reading::device(held_1b.saturating_add(arena_bytes / 4), 0, NO_LAG),
+        );
+        assert!(
+            ledger.claim_would_evict_graph_slots_or_prefix(
+                CommittedKind::GroupClass,
+                arena_bytes,
+                true,
+                false,
+            ),
+            "precondition: ledger Value ordering touches Prefix before Bank"
+        );
+        let op = Operation::Forward {
+            request: req,
+            kind: WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 64],
+            position: 0,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            prime: None,
+            chain: None,
+            committed: 64,
+        };
+        domain.open_group(&mut bindings, &[op]).unwrap();
+        assert!(
+            !domain.drafter_is_runtime_yielded(),
+            "Sub-Bug 1B: open_group must shrink elastic Bank above floor instead of killing Bound drafter"
+        );
+        assert!(domain.head_component.is_bound());
+        assert!(domain.group_class.is_some());
+        assert!(
+            domain.family.expert_bank().unwrap().slots() < slots_before_1b,
+            "Sub-Bug 1B: elastic Bank must shrink above floor to cover GroupClass claim"
+        );
+        assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes);
+
+        // 1C. OS memory `Pressure` shortage in `read_memory_at_boundary` while
+        //     shrinkable `CacheKind::Bank` sits above `floor` and outvalues
+        //     `GraphSlots`/`Prefix`: MUST shrink elastic `Bank` above `floor`
+        //     first and keep drafter ALIVE!
+        domain.close_group().unwrap();
+        domain.close(req).unwrap();
+        let slots_before_1c = domain.family.expert_bank().unwrap().slots();
+        assert!(
+            ledger.estimate().cache_of(CacheKind::Bank) >= row,
+            "precondition 1C: at least 1 shrinkable bank slot remains above floor"
+        );
+        // Trigger `Cause::Pressure(Warn)` via a host sample whose `held > cap`
+        // deficit is covered by shrinking 1 bank slot.
+        let now_1c = Instant::now() + Duration::from_secs(60);
+        let est_1c = ledger.estimate();
+        let total_1c = est_1c.held_now().saturating_add(row * 4);
+        let make_host_sample = |at: Instant, free_beyond: i64, pressure: seismic::PressureLevel| {
+            seismic::HostSample {
+                at,
+                page_bytes: 4096,
+                total: total_1c,
+                supply: seismic::Supply {
+                    free_beyond_target: free_beyond,
+                    clean_cache: 0,
+                    cold_reclaimable: 0,
+                },
+                reclaim_band: 0,
+                counted: seismic::Counted { at, lag: Duration::ZERO },
+                cold: seismic::ColdPages::default(),
+                evicted_anon: 0,
+                swap_used: 0,
+                own_reclaimed: None,
+                wired: None,
+                harm: Some(seismic::Harm { machine: 0, own: 0 }),
+                pressure: Some(pressure),
+                psi_stall_us: None,
+                lag: NO_LAG,
+                applied_floor: 0,
+                user_reserve: 0,
+                user_cap: None,
+                commit_headroom: None,
+            }
+        };
+        let s_norm = make_host_sample(now_1c, (row * 4) as i64, seismic::PressureLevel::Normal);
+        ledger.read(ledger.sampled(now_1c), Reading::host(&s_norm));
+        let s_warn = make_host_sample(
+            now_1c + Duration::from_secs(1),
+            0,
+            seismic::PressureLevel::Warn,
+        );
+        ledger.read(
+            ledger.sampled(now_1c + Duration::from_secs(1)),
+            Reading::host(&s_warn),
+        );
+        if matches!(
+            ledger.standing(),
+            Some(crate::memory::ledger::Standing::Shortage(
+                crate::memory::shortage::Cause::Pressure(_)
+            ))
+        ) {
+            let _ = domain
+                .read_memory_at_boundary(
+                    Some(&mut bindings),
+                    false,
+                    &std::collections::BTreeSet::new(),
+                )
+                .unwrap();
+            assert!(
+                !domain.drafter_is_runtime_yielded(),
+                "Sub-Bug 1C: read_memory_at_boundary under Pressure must shrink elastic Bank above floor instead of killing drafter"
+            );
+            assert!(domain.head_component.is_bound_or_idle());
+            assert!(
+                domain.family.expert_bank().unwrap().slots() < slots_before_1c,
+                "Sub-Bug 1C: elastic Bank must shrink above floor to relieve Pressure shortage"
+            );
+            assert_eq!(domain.served.borrow().idle_class_evictions, 0);
+            assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes);
+        }
+
+        drop(prefix_cache);
+        drop(domain);
+        drop(head_fixture);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// O8-B5 Sub-Bug 2:
+    /// A wide multi-place prefill `GroupClass` (`open_group oversized_under_pressure`
+    /// or `open_group claim` for optional `target_places > 1`) MUST NEVER permanently
+    /// yield a resident decode drafter (`ParkReason::RuntimeYield`, 512..4096 steps);
+    /// it must step down `places` / resize oversized `IdleClass` cleanly and keep
+    /// the decode drafter resident!
+    #[test]
+    fn o8_b5_subbug2_prefill_open_group_never_permanently_yields_decode_drafter() {
+        use crate::domain::ReservationLane;
+        use crate::domain::fixtures::{
+            banked_of, fixture_over, limits, loaded, misses_at, price_growth, tiny_definition,
+            tiny_manifest,
+        };
+        use crate::memory::ledger::{CacheKind, Reclaim, Value};
+        use crate::operation::{Operation, RequestId, WorkKind};
+
+        let (directory, _, mut head_fixture, _) =
+            loaded::drafted("o8-b5-subbug2-prefill-preserves-drafter");
+        let definition = crate::planning::fixtures::with_mtp_head(tiny_definition());
+        let manifest = tiny_manifest(&definition);
+        let method = crate::PlannedMethod::Mtp {
+            greedy_proposals: 1,
+            sampled_proposals: 1,
+            widths: crate::DraftWidths::Adaptive,
+        };
+        let base = fixture_over(
+            definition,
+            manifest,
+            limits(2, 3, false),
+            method,
+            None,
+            false,
+            crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        );
+        // Start with bank at `floor` (`committed = 1`) so bank shrink cannot mask
+        // whether `open_group` steps down `places` vs kills the drafter.
+        let (mut domain, mut bindings) = banked_of(base, seismic::BackendName::Cpu, 4, 1);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+
+        domain.detach_reclaimers();
+        head_fixture.detach_reclaimers();
+        std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+        domain.family.head_bound.set(false);
+        domain.attach_reclaimers();
+        domain.bind_component(ReservationLane::Head).unwrap();
+        let drafter_bytes = domain
+            .head_component
+            .resident_device_bytes(&ledger.store());
+        assert!(drafter_bytes > 0);
+        assert!(domain.drafter_is_runtime_yieldable());
+
+        // 2A. `open_group oversized_under_pressure`:
+        //     Hold a warm 2-place `IdleClass` (`32 MiB`), then tighten VRAM so
+        //     2-place no longer fits while 1-place (`4 MiB`) fits cleanly.
+        //     `open_group` MUST resize `IdleClass` `2 -> 1` and KEEP the drafter alive!
+        let per_row: u64 = 64 * 1024; // 64 rows -> 4 MiB 1-place arena
+        domain.with_family_mut(|f| {
+            f.prefill_arena_bytes_per_row = per_row;
+            f.prefill_arena_bytes = 32 * 1024 * 1024; // 32 MiB 2-place arena
+            f.release_group_retired = true;
+        });
+        let make_prefill = |position: usize| Operation::Forward {
+            request: RequestId(205),
+            kind: WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 64],
+            position,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            chain: None,
+            committed: 64,
+            prime: None,
+        };
+        domain.plan_successors(vec![make_prefill(64)]);
+        domain.open_group(&mut bindings, &[make_prefill(0)]).unwrap();
+        assert_eq!(domain.group_places().get(), 2);
+        domain.close_group().unwrap();
+        assert_eq!(
+            domain.idle_class.held_places().map(std::num::NonZeroUsize::get),
+            Some(2)
+        );
+        let oversized_idle_bytes = domain.idle_class.bytes();
+
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+        let est = ledger.estimate();
+        let held_now = est.budget().saturating_sub(est.free());
+        // Leave `8 MiB` of free headroom (enough for a lean 1-place `4 MiB`
+        // arena, strictly below the oversized 2-place arena).
+        let target_budget = held_now.max(est.allocated()).saturating_add(8 * 1024 * 1024);
+        // Timestamp strictly AFTER `bind_component`'s `settled_read_after`!
+        let now_2a = Instant::now() + Duration::from_secs(60);
+        ledger.read(
+            ledger.sampled(now_2a),
+            Reading::device(
+                target_budget,
+                target_budget.saturating_sub(est.allocated()),
+                NO_LAG,
+            ),
+        );
+        // Make fresh 2-place strictly exceed BOTH `idle_arena_now` (`32 MiB`, so
+        // `can_reuse_idle` is false) AND `multi_place_device_room + drafter_bytes`
+        // so `target_places` steps down `2 -> 1` (`oversized_under_pressure = true`).
+        let room_2a = domain.multi_place_device_room(false, false);
+        domain.with_family_mut(|f| {
+            f.prefill_arena_bytes = room_2a
+                .max(32 * 1024 * 1024)
+                .saturating_add(drafter_bytes)
+                .saturating_add(16 * 1024 * 1024);
+        });
+        domain.plan_successors(vec![make_prefill(192)]);
+        domain.open_group(&mut bindings, &[make_prefill(128)]).unwrap();
+        assert!(
+            !domain.drafter_is_runtime_yielded(),
+            "Sub-Bug 2A: open_group oversized_under_pressure must step down IdleClass instead of permanently killing decode drafter"
+        );
+        assert!(domain.head_component.is_bound_or_idle());
+        assert_eq!(domain.group_places().get(), 1);
+        domain.close_group().unwrap();
+        assert!(
+            domain.idle_class.held_places().map(std::num::NonZeroUsize::get) == Some(1)
+                && domain.idle_class.held_arena_bytes() < 32 * 1024 * 1024,
+            "Sub-Bug 2A: lean 1-place IdleClass must replace oversized 2-place 32 MiB arena (oversized_idle_bytes={oversized_idle_bytes})"
+        );
+
+        // 2B. `open_group claim` for optional multi-place (`target_places = 2`,
+        //     `min_places = 1`) where 2-place arena would evict low-value `Prefix`
+        //     while 1-place arena fits without touching `Prefix` or drafter:
+        //     MUST step down `target_places` `2 -> 1` and keep drafter ALIVE!
+        read(&ledger, now_2a + Duration::from_secs(10));
+        let _ = domain.release_idle_class_now();
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+        let one_place_arena = 4 * 1024 * 1024;
+        let two_place_arena = 16 * 1024 * 1024;
+        domain.with_family_mut(|f| {
+            f.prefill_arena_bytes_per_row = one_place_arena / 64;
+            f.prefill_arena_bytes = two_place_arena;
+        });
+        let prefix_bytes = 12 * 1024 * 1024;
+        let prefix = ledger
+            .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Unbacked)
+            .expect("prefix fits");
+        prefix.value(Value::NONE);
+        // Set free room = `one_place_arena + 1 MiB` (enough for 1-place without
+        // touching `Prefix`, while 2-place fits in `multi_place_device_room` ONLY
+        // by evicting `Prefix`!).
+        let est2 = ledger.estimate();
+        let headroom = one_place_arena + 1024 * 1024;
+        let total2 = est2.held_now().saturating_add(headroom);
+        ledger.read(
+            ledger.sampled(now_2a + Duration::from_secs(20)),
+            Reading::device(total2, total2.saturating_sub(est2.allocated()), NO_LAG),
+        );
+        domain.plan_successors(vec![make_prefill(320)]);
+        domain.open_group(&mut bindings, &[make_prefill(256)]).unwrap();
+        assert!(
+            !domain.drafter_is_runtime_yielded(),
+            "Sub-Bug 2B: optional multi-place prefill claim must step down places instead of permanently killing decode drafter"
+        );
+        assert!(domain.head_component.is_bound_or_idle());
+        assert_eq!(
+            domain.group_places().get(),
+            1,
+            "Sub-Bug 2B: optional 2-place prefill that would evict Prefix must step down to 1 place"
+        );
+        assert_eq!(
+            ledger.estimate().cache_of(CacheKind::Prefix),
+            prefix_bytes,
+            "Sub-Bug 2B: stepping down 2 -> 1 place must leave Prefix intact"
+        );
+        domain.close_group().unwrap();
+
+        // 2C. Discrete split-host GPU with `parks_drafter_for_prefill == true`
+        //     and `Bank` at `floor`: mandatory 1-place prefill arena that would
+        //     evict `Prefix` MUST temporarily park the drafter with
+        //     `ParkReason::Prefill` (reserving VRAM for immediate decode restore,
+        //     ZERO 512..4096-step `RuntimeYield` lockout!) while sparing `Prefix`.
+        let unified_ledgers = domain.resources.ledgers().clone();
+        let (split_ledgers, host_ledger) =
+            unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
+        domain.set_test_ledgers(split_ledgers);
+        domain.set_test_parks_drafter_for_prefill(true);
+        let _ = domain.release_idle_class_now();
+        let arena_2c = (drafter_bytes / 2).max(4096);
+        domain.with_family_mut(|f| {
+            f.prefill_arena_bytes_per_row = 0;
+            f.prefill_arena_bytes = arena_2c;
+        });
+        let est3 = ledger.estimate();
+        let tight_2c = est3.held_now().saturating_add(arena_2c / 2);
+        ledger.read(
+            ledger.sampled(now_2a + Duration::from_secs(30)),
+            Reading::device(
+                tight_2c,
+                tight_2c.saturating_sub(est3.allocated()),
+                NO_LAG,
+            ),
+        );
+        assert!(
+            ledger.claim_would_evict_graph_slots_or_prefix(
+                crate::memory::ledger::CommittedKind::GroupClass,
+                arena_2c,
+                true,
+                false,
+            ),
+            "precondition 2C: mandatory 1-place prefill would evict Prefix without parking drafter"
+        );
+        domain.open_group(&mut bindings, &[make_prefill(384)]).unwrap();
+        assert!(
+            !domain.drafter_is_runtime_yielded(),
+            "Sub-Bug 2C: discrete prefill with parks_drafter_for_prefill must NOT permanently RuntimeYield the drafter"
+        );
+        assert!(
+            domain.head_component.is_parked(),
+            "Sub-Bug 2C: drafter must be temporarily parked in host RAM for prefill"
+        );
+        assert!(
+            domain.head_component.parked_bytes() > 0,
+            "Sub-Bug 2C: prefill park must use ParkReason::Prefill (non-zero VRAM reserve) so bank cannot steal its room"
+        );
+        assert!(host_ledger.estimate().committed() > 0);
+        assert_eq!(
+            ledger.estimate().cache_of(CacheKind::Prefix),
+            prefix_bytes,
+            "Sub-Bug 2C: temporary ParkReason::Prefill must leave Prefix untouched"
+        );
+        domain.close_group().unwrap();
+        drop(prefix);
+        drop(domain);
+        drop(head_fixture);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// O8-B5 Sub-Bug 3:
+    /// After a memory-pressure yield (`YieldReason::Pressure`, `ParkReason::RuntimeYield`
+    /// reserving 0 VRAM bytes), the elastic expert bank expands into the freed VRAM
+    /// (reaching `Whole` on 24/32 GB or filling `Partial` right up to `bank_hold_ceiling`
+    /// even with zero post-yield slot growth). At idle restore past
+    /// `next_reprobe_at_steps`:
+    /// - 3A: `Whole` bank growth into freed VRAM MUST NOT permanently lock out a
+    ///   pressure-yielded drafter; re-probe opens and `bind_component` shrinks
+    ///   bank slots above `floor` cleanly without evicting `IdleClass` or `Prefix`.
+    /// - 3B: `Partial` bank with zero post-yield slot growth, zero standing
+    ///   pressure (`held_now <= bank_hold_ceiling`), and ample pre-existing
+    ///   elastic bank slots above `floor` MUST NOT lock out restore.
+    #[test]
+    fn o8_b5_subbug3_pressure_yielded_drafter_never_locked_out_by_whole_or_partial_bank_growth() {
+        use super::RUNTIME_YIELD_REPROBE_BASE_STEPS;
+        use crate::domain::{ProgramFamily as _, ReservationLane};
+        use crate::domain::fixtures::{banked_drafted, loaded, misses_at, price_growth};
+        use crate::memory::ledger::{CacheKind, CommittedKind, Reclaim, Value};
+
+        // --- 3A: `Whole` bank growth after `pressure_yielded` ---
+        {
+            let (directory, _, mut head_fixture, _) =
+                loaded::drafted("o8-b5-subbug3a-whole-bank-unlock-no-lockout");
+            let (mut domain, mut bindings) = banked_drafted(seismic::BackendName::Cpu, 4, 3);
+            let unified_ledgers = domain.resources.ledgers().clone();
+            let ledger = unified_ledgers.device().clone();
+            let (split_ledgers, host_ledger) =
+                unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
+
+            domain.detach_reclaimers();
+            head_fixture.detach_reclaimers();
+            std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+            domain.family.head_bound.set(false);
+            domain.attach_reclaimers();
+            domain.set_test_ledgers(split_ledgers);
+
+            domain.bind_component(ReservationLane::Head).unwrap();
+            price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+            let drafter_bytes = domain
+                .head_component
+                .resident_device_bytes(&ledger.store());
+            assert!(drafter_bytes > 0);
+
+            // Warm `IdleClass` + `Prefix` to prove restore shrinks `Bank` first without evicting them.
+            let gs_bytes = (drafter_bytes / 2).max(4096);
+            let prefix_bytes = (drafter_bytes / 4).max(4096);
+            domain.with_family_mut(|f| {
+                f.prefill_arena_bytes = gs_bytes;
+            });
+            let warm_op = crate::operation::Operation::Forward {
+                request: crate::operation::RequestId::admitted(),
+                kind: crate::operation::WorkKind::Prefill,
+                tokens: vec![crate::TokenId(1); 64],
+                position: 0,
+                conditioning: None,
+                demand: crate::batching::Demand::NONE,
+                select: Vec::new(),
+                front: Vec::new(),
+                prime: None,
+                chain: None,
+                committed: 64,
+            };
+            domain.open_group(&mut bindings, &[warm_op]).unwrap();
+            domain.close_group().unwrap();
+            ledger.reclaim_kinds(
+                u64::MAX,
+                crate::memory::ledger::ReliefBoundary::Idle,
+                |kind| kind == CacheKind::Spare,
+            );
+            let prefix_cache = ledger
+                .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Unbacked)
+                .expect("prefix fits");
+            prefix_cache.value(Value::NONE);
+            domain.served.borrow_mut().decode_steps = 100;
+            domain.value_cache(None).unwrap();
+
+            // Pressure yield (`pressure_yielded = true`).
+            domain
+                .yield_drafter_under_pressure(&mut bindings, "test whole bank lockout")
+                .unwrap();
+            assert!(domain.drafter_is_runtime_yielded());
+            assert!(domain.drafter_yield.is_pressure_yielded());
+            assert!(domain.head_component.is_parked());
+
+            // Elastic bank expands into freed VRAM and reaches `Whole` (`3 -> 4`).
+            assert_eq!(
+                domain
+                    .follow_cache_targets(&mut bindings, wake(), wake())
+                    .unwrap(),
+                Followed::Grew(BankStep::Begun(crate::planning::BankTier::Bank)),
+            );
+            while domain.advance_expert_bank(wake()).unwrap().is_none() {}
+            assert_eq!(domain.family.expert_bank().unwrap().slots(), 4);
+            assert!(domain.is_bank_whole_resident(domain.family.expert_bank().unwrap()));
+
+            // Pin `held_now` right at `bank_hold_ceiling` (`0` free room — 24/32 GB VRAM).
+            let ceiling = ledger.estimate().bank_hold_ceiling();
+            let limit = ledger
+                .estimate()
+                .cap()
+                .map_or(ceiling, |cap| ceiling.min(cap));
+            let take = limit.saturating_sub(ledger.estimate().held_now());
+            let _pinned = (take > 0).then(|| {
+                ledger
+                    .change(|keeping| {
+                        ledger.claim_at(&keeping.claims(), None, CommittedKind::Scratch, take)
+                    })
+                    .expect("pin filler fits")
+            });
+            domain.value_cache(None).unwrap();
+            assert_eq!(
+                ledger.estimate().held_now(),
+                ledger.estimate().bank_hold_ceiling()
+            );
+
+            // Past `next_reprobe_at_steps`: MUST NOT be permanently locked out!
+            domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_REPROBE_BASE_STEPS;
+            domain.maybe_open_drafter_reprobe_at_idle();
+            assert!(
+                !domain.drafter_is_runtime_yielded(),
+                "Sub-Bug 3A: pressure_yielded drafter MUST NOT be permanently locked out when bank grew to Whole"
+            );
+            assert!(
+                domain.drafter_yield.restore_bank_reclaim_bytes() >= drafter_bytes,
+                "Sub-Bug 3A: restore must budget elastic bank reclaim covering drafter_bytes"
+            );
+
+            // Restoring the drafter shrinks `Bank` cleanly without evicting `IdleClass` / `Prefix`.
+            domain.bind_component(ReservationLane::Head).unwrap();
+            assert!(domain.family.head_is_bound());
+            assert!(!domain.head_component.is_parked());
+            assert_eq!(host_ledger.estimate().committed(), 0);
+            assert!(
+                domain.family.expert_bank().unwrap().slots() < 4,
+                "Sub-Bug 3A: restoring pressure-yielded drafter must shrink Whole bank back above floor"
+            );
+            assert_eq!(domain.served.borrow().idle_class_evictions, 0);
+            assert!(domain.idle_class.held_places().is_some());
+            assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes);
+
+            drop(_pinned);
+            drop(prefix_cache);
+            drop(domain);
+            drop(head_fixture);
+            let _ = std::fs::remove_dir_all(directory);
+        }
+
+        // --- 3B: `Partial` bank with zero post-yield growth and ample slots above `floor` ---
+        {
+            let (directory, _, mut head_fixture, _) =
+                loaded::drafted("o8-b5-subbug3b-partial-bank-preexisting-slots-no-lockout");
+            let (mut domain, mut bindings) = banked_drafted(seismic::BackendName::Cpu, 8, 4);
+            let row = bank_row(&domain);
+            let ledger = domain.resources.ledgers().device().clone();
+            let start = Instant::now();
+            read(&ledger, start + Duration::from_millis(100));
+            read(&ledger, start + Duration::from_millis(200));
+            price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+
+            domain.detach_reclaimers();
+            head_fixture.detach_reclaimers();
+            std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+            domain.family.head_bound.set(false);
+            domain.attach_reclaimers();
+            domain.bind_component(ReservationLane::Head).unwrap();
+            let drafter_bytes = domain
+                .head_component
+                .resident_device_bytes(&ledger.store());
+            assert!(drafter_bytes > 0);
+
+            // Pressure yield at `slots = 4` (`floor = 1` -> 3 elastic slots above floor).
+            domain
+                .yield_drafter_under_pressure(&mut bindings, "test partial pre-existing slots")
+                .unwrap();
+            assert!(domain.drafter_yield.is_pressure_yielded());
+
+            // Bank shrinks `4 -> 2` during pressure, then regrows `2 -> 4` once
+            // pressure clears (`current_slots == 4`, same as at yield).
+            let reclaimed = ledger.reclaim_kinds(
+                2 * row,
+                crate::memory::ledger::ReliefBoundary::Idle,
+                |ck| ck == CacheKind::Bank,
+            );
+            assert!(reclaimed >= 2 * row);
+            assert_eq!(domain.family.expert_bank().unwrap().slots(), 2);
+
+            let room_for_4 = ledger
+                .estimate()
+                .bank_hold_ceiling()
+                .saturating_sub(ledger.estimate().held_now())
+                .saturating_sub(2 * row);
+            let filler_4 = ledger
+                .change(|keeping| {
+                    ledger.claim_at(&keeping.claims(), None, CommittedKind::Scratch, room_for_4)
+                })
+                .expect("filler fits");
+            assert_eq!(
+                domain
+                    .follow_cache_targets(&mut bindings, wake(), wake())
+                    .unwrap(),
+                Followed::Grew(BankStep::Begun(crate::planning::BankTier::Bank)),
+            );
+            while domain.advance_expert_bank(wake()).unwrap().is_none() {}
+            assert_eq!(domain.family.expert_bank().unwrap().slots(), 4);
+            drop(filler_4);
+
+            // Pin `held_now == bank_hold_ceiling` (zero standing pressure, 0 free room,
+            // 3 elastic slots above floor >= drafter_bytes).
+            let held_at_4 = ledger.estimate().held_now();
+            ledger.read(
+                ledger.sampled(start + Duration::from_millis(300)),
+                Reading::device(held_at_4, 0, NO_LAG),
+            );
+            domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_REPROBE_BASE_STEPS;
+            assert!(
+                domain.drafter_fits_without_pressure(),
+                "Sub-Bug 3B: drafter_fits_without_pressure must credit pre-existing elastic bank slots above floor when standing pressure cleared"
+            );
+            domain.maybe_open_drafter_reprobe_at_idle();
+            assert!(
+                !domain.drafter_is_runtime_yielded(),
+                "Sub-Bug 3B: idle re-probe must open using pre-existing elastic bank slots above floor"
+            );
+
+            drop(domain);
+            drop(head_fixture);
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+
+/// Regression test for Bug #10 Part 4: when `IdleClass` (`GraphSlots`) was
+/// ALREADY yielding at refusal time (`idle_class_yielded == true`),
+/// `select_bank_move` must stay latched (forbidding the `true -> true` 70 ms
+/// per-token retry spin), while still reopening on a genuine `false -> true`
+/// valuation flip and isolating store-scoped `idle_class_bytes` per tier.
+#[test]
+fn growth_refusal_does_not_spin_when_idle_class_was_already_yielding_at_refusal() {
+    use crate::domain::{BankHolding, GrowthRefusal};
+    use crate::experts::derived::{BankMove, BankShape, HoldingTarget};
+    use crate::memory::ledger::{CacheKind, CommittedKind, Value};
+    use crate::planning::BankTier;
+
+    let slot_bytes: u64 = 16 << 20;
+    let block_bytes: u64 = 8 << 20;
+    let idle_bytes: u64 = 2 * block_bytes;
+    let t0 = Instant::now();
+    let (device, host) = discrete_ledgers(t0);
+    let available = block_bytes + idle_bytes + block_bytes;
+    let t1 = t0 + Duration::from_millis(50);
+    device.read(device.sampled(t1), Reading::device(TOTAL, available, NO_LAG));
+    let t2 = t1 + Duration::from_millis(50);
+    device.read(device.sampled(t2), Reading::device(TOTAL, available, NO_LAG));
+
+    let bank_cache = device
+        .cache(CacheKind::Bank, block_bytes, crate::memory::ledger::Reclaim::Unbacked)
+        .expect("bank cache fits");
+    let graph_slots = device
+        .cache(CacheKind::GraphSlots, idle_bytes, crate::memory::ledger::Reclaim::Unbacked)
+        .expect("graph slots cache fits");
+    // GraphSlots is ALREADY yielding to Bank when refusal is recorded!
+    bank_cache.value(Value::recompute(10.0, 1, std::num::NonZeroU64::new(block_bytes).unwrap()));
+    graph_slots.value(Value::recompute(0.001, 1, std::num::NonZeroU64::new(idle_bytes).unwrap()));
+    let est = device.estimate();
+    assert!(est.graph_slots_yield_to_bank());
+
+    let mut refused = [None; BankTier::COUNT];
+    refused[BankTier::Bank.index()] = Some(GrowthRefusal::record(
+        None,
+        &est,
+        BankTier::Bank,
+        64,
+        idle_bytes,
+        t2,
+    ));
+    assert!(refused[BankTier::Bank.index()].unwrap().idle_class_yielded);
+
+    let ledger_of = |tier| match tier {
+        BankTier::Bank => &device,
+        BankTier::Host => &host,
+    };
+    let experts = HoldingTarget {
+        holding: BankHolding::Experts,
+        tier: BankTier::Bank,
+        at: 64,
+        owed: 0,
+        prefill_reserve: 0,
+        device_headroom: None,
+        shape: BankShape::new(block_bytes, 8, 512, 512),
+        charge: Box::new(move |slots| slots * slot_bytes),
+    };
+    let no_pause = [0.0; BankTier::COUNT];
+    let mut idle_dev = [0u64; BankTier::COUNT];
+    idle_dev[BankTier::Bank.index()] = idle_bytes;
+
+    // `true -> true`: MUST stay latched even though `target_bytes > free_headroom`
+    // and `idle_bytes > 0`!
+    assert_eq!(
+        super::select_bank_move(&[(&experts, 75)], ledger_of, &refused, &no_pause, &idle_dev, false, t2),
+        None,
+        "true -> true yielding GraphSlots must stay latched (no 70 ms retry spin)"
+    );
+
+    // Store-scoping check: device `IdleClass` bytes (`idle_dev[Bank] > 0`,
+    // `idle_dev[Host] == 0`) must NEVER reopen a `BankTier::Host` refusal even
+    // if `Host` has `idle_class_yielded == false` and yielding `GraphSlots`.
+    // Pin host `pinned_free()` below the 11-slot (176 MiB) target so
+    // `growth_releases_idle_class` genuinely depends on host-store `IdleClass`.
+    let host_bank = host
+        .cache(CacheKind::Bank, block_bytes, crate::memory::ledger::Reclaim::Unbacked)
+        .expect("host bank fits");
+    let host_graph = host
+        .cache(CacheKind::GraphSlots, idle_bytes, crate::memory::ledger::Reclaim::Unbacked)
+        .expect("host graph fits");
+    let host_filler_bytes = host.estimate().pinned_free().saturating_sub(block_bytes);
+    let host_filler = host
+        .change(|k| host.claim_at(&k.claims(), None, CommittedKind::Load, host_filler_bytes))
+        .expect("host filler fits");
+    host_bank.value(Value::recompute(10.0, 1, std::num::NonZeroU64::new(block_bytes).unwrap()));
+    host_graph.value(Value::recompute(0.001, 1, std::num::NonZeroU64::new(idle_bytes).unwrap()));
+    refused[BankTier::Host.index()] = Some(GrowthRefusal::record(
+        None,
+        &host.estimate(),
+        BankTier::Host,
+        64,
+        0,
+        t2,
+    ));
+    let host_target = HoldingTarget {
+        holding: BankHolding::Host,
+        tier: BankTier::Host,
+        at: 64,
+        owed: 0,
+        prefill_reserve: 0,
+        device_headroom: None,
+        shape: BankShape::new(block_bytes, 0, 512, 512),
+        charge: Box::new(move |slots| slots * slot_bytes),
+    };
+    assert_eq!(
+        super::select_bank_move(&[(&host_target, 75)], ledger_of, &refused, &no_pause, &idle_dev, false, t2),
+        None,
+        "device-store IdleClass bytes must not unlock a Host-tier GrowthRefusal"
+    );
+
+    // Genuine `false -> true` valuation flip on Host with Host-store IdleClass
+    // bytes DOES reopen the latch once `idle_host[Host] > 0`.
+    let mut idle_host = [0u64; BankTier::COUNT];
+    idle_host[BankTier::Host.index()] = idle_bytes;
+    assert_eq!(
+        super::select_bank_move(&[(&host_target, 75)], ledger_of, &refused, &no_pause, &idle_host, false, t2),
+        Some((BankHolding::Host, BankMove::Grow { to: 75 })),
+        "false -> true valuation flip with same-store IdleClass bytes must still reopen latch"
+    );
+
+    drop(host_filler);
+    drop(host_graph);
+    drop(host_bank);
+    drop(graph_slots);
+    drop(bank_cache);
+}
+
+/// Regression test for Bug #10 Part 3: `grow_expert_bank` clamped fallback must:
+/// 1. First clamp to `immediate_headroom + idle_bytes_in_store` when full `to`
+///    deferred on an `AtFloor` `Prefix` reclaimer while yielding `IdleClass`
+///    (`GraphSlots`) exists in the same store, so `AtFloor` `Prefix` never
+///    strands yielding `IdleClass`.
+/// 2. Never add non-fungible `bank_spare()` into `immediate_headroom` on the
+///    fallback clamp.
+#[test]
+fn grow_expert_bank_clamped_fallback_ignores_non_fungible_bank_spare_and_reclaims_idle_class_past_at_floor_prefix() {
+    use crate::domain::fixtures::{misses_by, price_growth};
+    use crate::memory::ledger::{CacheKind, CommittedKind, Reclaim, ReclaimOutcome, Value};
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 6, 2);
+        let row = bank_row(&domain);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        let total = 8 * (1u64 << 30);
+        let read_wddm = |at: Instant| {
+            let alloc = ledger.estimate().allocated();
+            ledger.read(
+                ledger.sampled(at),
+                Reading::device(total, total.saturating_sub(alloc), NO_LAG)
+                    .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::WddmLocal),
+            );
+        };
+        read_wddm(start + Duration::from_millis(100));
+        read_wddm(start + Duration::from_millis(200));
+
+        // 1. Hold 1 * row of retired `IdleClass` (`GraphSlots`, yielding to Bank)
+        //    + 1 * row of pinned `AtFloor` `Prefix` (also yielding to Bank) +
+        //    `1 * row` of free room inside `bank_budget()`.
+        //    Total derived target = `2 -> 5` (`3 * row`: 1 free + 1 IdleClass + 1 Prefix).
+        //    Full `to = 5` defers because `Prefix` returns `AtFloor`; clamped
+        //    fallback MUST try `immediate_headroom + idle_bytes_in_store` (`2 -> 4`,
+        //    `2 * row`) and reclaim `IdleClass` instead of stranding at `3` (`1 * row`)!
+        let idle_claim = ledger
+            .change(|k| ledger.claim_at(&k.claims(), None, CommittedKind::GroupClass, row))
+            .expect("idle claim fits");
+        ledger
+            .change(|_| idle_claim.entry().take(&idle_claim.entry().change(), row, seismic::memory::Wiring::Pageable))
+            .expect("idle allocates");
+        domain.idle_class.idle(None, vec![idle_claim]);
+        domain.value_idle_class();
+
+        let pinned_prefix = crate::memory::ledger::LocalReclaimer::new(|_, _| {
+            Ok(ReclaimOutcome::AtFloor)
+        });
+        let prefix_bytes = row + ledger.estimate().cache_of(CacheKind::Spare);
+        let prefix = ledger
+            .cache(
+                CacheKind::Prefix,
+                prefix_bytes,
+                Reclaim::Backed(
+                    std::sync::Arc::downgrade(&pinned_prefix)
+                        as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>,
+                ),
+            )
+            .expect("prefix fits");
+        prefix.value(Value::recompute(0.000_001, 1, std::num::NonZeroU64::new(prefix_bytes).unwrap()));
+
+        let filler_bytes = ledger.estimate().bank_free().saturating_sub(row);
+        let filler = ledger
+            .change(|k| ledger.claim_at(&k.claims(), None, CommittedKind::Load, filler_bytes))
+            .expect("filler fits");
+        ledger
+            .change(|_| filler.entry().take(&filler.entry().change(), filler_bytes, seismic::memory::Wiring::Pageable))
+            .expect("filler allocates");
+        read_wddm(start + Duration::from_millis(300));
+
+        price_growth(&mut domain, &mut bindings, misses_by(10, &[(1, 4), (3, 4)]));
+        domain.served.borrow_mut().decode_steps = 500;
+        domain.value_cache(None).unwrap();
+        assert!(ledger.estimate().prefix_yields_to_bank());
+        assert!(ledger.estimate().graph_slots_yield_to_bank());
+        assert_eq!(domain.idle_class.bytes_in(&ledger.store()), row);
+
+        let step = domain
+            .follow_cache_targets(&mut bindings, wake(), wake())
+            .unwrap();
+        assert!(
+            matches!(step, Followed::Grew(BankStep::Begun(_))),
+            "{backend:?}: must reclaim yielding IdleClass past AtFloor Prefix and begin 2 -> 4 ({step:?})"
+        );
+        for _ in 0..16 {
+            if domain.advance_expert_bank(wake()).unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            domain.expert_residency().unwrap().unwrap().slots,
+            4,
+            "{backend:?}: clamped fallback must reclaim IdleClass and land at 4 slots (1 free + 1 IdleClass), not strand at 3"
+        );
+        assert_eq!(
+            domain.idle_class.bytes_in(&ledger.store()),
+            0,
+            "{backend:?}: yielding IdleClass must have been reclaimed"
+        );
+
+        // 2. With 0 immediate headroom, 0 IdleClass, and only an AtFloor Prefix,
+        //    even if `bank_spare()` were non-zero, `grow_expert_bank` fallback
+        //    must NOT try to grow past `limit - max(held_now, physical_resident)`.
+        assert_eq!(ledger.estimate().bank_free(), 0);
+        let step_none = domain
+            .follow_cache_targets(&mut bindings, wake(), wake())
+            .unwrap();
+        assert!(
+            !matches!(step_none, Followed::Grew(BankStep::Begun(_))),
+            "{backend:?}: zero immediate headroom with only AtFloor Prefix must not begin doomed growth ({step_none:?})"
+        );
+
+        drop(prefix);
+        drop(filler);
+    }
+}

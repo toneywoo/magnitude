@@ -5,8 +5,9 @@
 //! (`Estimate` & `Reading`).
 //!
 //! Every store kind's reserve policy lives here once:
-//! - [`StoreReserveKind::Host`]: plain host RAM (`reclaim_band` + `unit` pinned
-//!   scarcity cushion).
+//! - [`StoreReserveKind::Host`]: plain host RAM (`pinned_os_reserve` +
+//!   `reclaim_band` + `unit` pinned reserve for unswappable pinned host
+//!   allocations, while keeping pageable `resident_budget` untouched).
 //! - [`StoreReserveKind::WiredUnified`]: macOS Metal (`HostGrant::Wired`) wired
 //!   execution reserve, pinned immediate-supply ceiling, and `Warn | Critical`
 //!   optional elastic growth veto.
@@ -164,6 +165,25 @@ pub(crate) fn wddm_local_cache_reserve(process_budget: u64) -> u64 {
     (1024 * MIB).min(process_budget / 4)
 }
 
+/// Structural OS/WDDM local VRAM reserve withheld from static capacity
+/// (`MemoryBudget::stable`) on Windows WDDM discrete devices
+/// (`DiscreteCacheReservePolicy::WddmLocal`).
+///
+/// Windows WDDM VidMm / DWM permanently withholds ~10–13% of physical VRAM
+/// from a process's idle DXGI `Budget` / `VK_EXT_memory_budget` (~6.84 GB on a
+/// 7.64 GB GPU, ~8.06 GB on a 9.13 GB GPU, ~14.38 GiB on a 16 GiB GPU).
+/// Withholding `(physical_vram / 8).clamp(512 MiB, 3 GiB).min(physical_vram / 4)`
+/// in static assessment aligns static fit verdicts with idle WDDM live budgets
+/// (6.69 GB on 7.64 GB, 7.99 GB on 9.13 GB, 14.0 GiB on 16 GiB) while live
+/// `FitMode::Live` loads still observe the full live DXGI / Vulkan budget above
+/// this reserve without clamping. Continuous and strictly monotone in
+/// `physical_vram`.
+pub(crate) fn wddm_local_os_reserve(physical_vram: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    (physical_vram / 8).clamp(512 * MIB, 3 * GIB).min(physical_vram / 4)
+}
+
 /// Single-owner elastic VRAM cache reserve policy for discrete device stores
 /// (`DeviceGrant::Own`, `Reading`, `Estimate::bank_budget`, and
 /// `MemoryBudget::for_elastic_bank`).
@@ -190,6 +210,51 @@ impl DiscreteCacheReservePolicy {
             BackendName::Cuda | BackendName::Vulkan if executor.is_wddm() => Self::WddmLocal,
             BackendName::Vulkan => Self::TtmSpill,
             _ => Self::Fixed,
+        }
+    }
+
+    /// Single-owner fixed elastic headroom reserve for discrete `Fixed`
+    /// executors (non-WDDM discrete CUDA). Returns `0` for `WddmLocal`,
+    /// `TtmSpill`, and non-CUDA `Fixed` backends.
+    ///
+    /// Never subtracts `reserve_bytes` from the elastic headroom:
+    /// `Reading::device_with_limits` and `Fit::placement` already shift `total`
+    /// and `free_beyond_target` by `reserve_bytes`, so `budget()` already
+    /// excludes `reserve_bytes`. Keeps the full capacity-derived elastic
+    /// cushion (`discrete_cuda_elastic_headroom(physical_vram)`), bounded only
+    /// by a quarter of usable VRAM after `reserve_bytes` (matching
+    /// `--vram-max`'s `fixed_reserve.min(cap / 4)` bound), so first-prefill
+    /// CUDA module/stack/driver spikes stay absorbed below `budget()` instead
+    /// of tripping `FloorShort` (#982).
+    pub fn fixed_elastic_reserve(
+        self,
+        executor: &Executor,
+        physical_vram: u64,
+        reserve_bytes: u64,
+    ) -> u64 {
+        match (self, executor.backend()) {
+            (Self::Fixed, BackendName::Cuda) => {
+                let usable = physical_vram.saturating_sub(reserve_bytes);
+                discrete_cuda_elastic_headroom(physical_vram).min(usable / 4)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Single-owner elastic VRAM cache reserve attached to a live discrete
+    /// device grant (`DeviceGrant::Own`) for `(executor, capacity, used,
+    /// reserve_bytes)`.
+    pub fn own_cache_reserve(
+        self,
+        executor: &Executor,
+        capacity: u64,
+        used: u64,
+        reserve_bytes: u64,
+    ) -> u64 {
+        match self {
+            Self::TtmSpill => discrete_device_cache_reserve(capacity, used),
+            Self::WddmLocal => wddm_local_cache_reserve(capacity),
+            Self::Fixed => self.fixed_elastic_reserve(executor, capacity, reserve_bytes),
         }
     }
 
@@ -292,31 +357,70 @@ pub(crate) fn unwired_uma_fallback_reserve(total: u64) -> u64 {
 }
 
 /// Baseline OS working-set headroom preserved in OS-managed host RAM (`os_ram`)
-/// when statically sizing unwired unified GPUs (`MemoryBudget::stable`).
+/// for unreclaimable GPU/pinned host allocations:
+/// - static sizing of unwired unified GPUs (`UnwiredUnified` / `MemoryBudget::stable`);
+/// - static & live pinned host-tier budgets (`StoreReserveKind::Host`, e.g.
+///   Linux discrete CUDA `cuMemHostRegister_v2` / `cuMemHostAlloc` pinned pages)
+///   via [`remaining_pinned_os_reserve`], avoiding double-reservation with
+///   `HostSample::os_reserve_applied()` (`applied_floor + user_reserve`) and
+///   leaving pageable CPU `resident_budget` untouched (#822).
 ///
 /// Unlike macOS Metal (`recommendedMaxWorkingSetSize`, ~66–75% of RAM),
-/// Linux/Windows unwired UMA drivers frequently report heap totals up to 100%
-/// of `MemTotal` (e.g. NVIDIA GB10, Mesa RADV/ANV). On APUs with an
-/// OS-unmanaged BIOS carve-out (`dedicated`), the OS resides solely in `os_ram`,
-/// so only the host-backed portion of the placement is bounded by
-/// `os_ram - unwired_uma_os_reserve(os_ram)` while `dedicated` remains usable.
+/// Linux/Windows unwired UMA drivers and bare-metal discrete CUDA host pinning
+/// expose up to 100% of `MemTotal`. On APUs with an OS-unmanaged BIOS
+/// carve-out (`dedicated`), the OS resides solely in `os_ram`, so only the
+/// host-backed portion of the placement is bounded by
+/// `os_ram - host_os_working_set_reserve(os_ram)` while `dedicated` remains usable.
 ///
 /// Formula: `(os_ram / 8).clamp(2 GiB, 8 GiB).min(os_ram / 4)`
 /// (2 GiB @ 8–16 GiB, 4 GiB @ 32 GiB, 8 GiB @ 64–128 GiB; continuous and
 /// strictly monotone in `os_ram`).
-pub(crate) fn unwired_uma_os_reserve(os_ram: u64) -> u64 {
+pub(crate) fn host_os_working_set_reserve(os_ram: u64) -> u64 {
     const GIB: u64 = 1 << 30;
     (os_ram / 8).clamp(2 * GIB, 8 * GIB).min(os_ram / 4)
 }
 
+/// Remaining OS working-set headroom to preserve in immediate supply for
+/// unreclaimable pinned host allocations (`StoreReserveKind::Host`) after
+/// crediting any OS/cgroup floor and explicit user `--ram-reserve` already
+/// deducted from `sample.supply.free_beyond_target`:
+///
+/// `host_os_working_set_reserve(sample.raw_total()).saturating_sub(sample.os_reserve_applied())`
+///
+/// Returns `0` on Windows WDDM (`sample.commit_headroom.is_some()`), where
+/// shared GPU host-tier allocations are backed by Windows virtual commit /
+/// pagefile and already guarded by `wddm_non_local_reserve` + `windows_floor`
+/// rather than unswappable Linux/macOS OS-pinned pages (#822, #954).
+///
+/// Guarantees zero double-reservation when `oom_floor` or `--ram-reserve`
+/// already withholds part or all of the OS working set (#822).
+pub(crate) fn remaining_pinned_os_reserve(sample: &HostSample) -> u64 {
+    if sample.commit_headroom.is_some() {
+        return 0;
+    }
+    host_os_working_set_reserve(sample.raw_total()).saturating_sub(sample.os_reserve_applied())
+}
+
+/// Safe elastic-bank ceiling below an explicit `user_cap` (`--ram-max` /
+/// `memoryLimits.host.maxBytes`) on [`StoreReserveKind::UnwiredUnified`]
+/// stores: keeps `cache_reserve.min(cap / 4) + unit` free below `cap` itself
+/// (mirroring `Discrete`'s `cap_safe`), so spare physical RAM above `cap`
+/// never lets the elastic bank pack to 99.8% of `cap` and starve prefill or
+/// `HostStaging` (#961 §6.7, #355).
+fn unwired_user_cap_safe(cap: u64, cache_reserve: u64, unit: u64) -> u64 {
+    cap.saturating_sub(cache_reserve.min(cap / 4))
+        .saturating_sub(unit)
+}
+
 /// Static usable ceiling of OS-managed host RAM (`os_ram`) after preserving
-/// baseline OS working-set headroom ([`unwired_uma_os_reserve`]), avoiding
+/// baseline OS working-set headroom ([`host_os_working_set_reserve`]), avoiding
 /// double-reserving when `host_user_reserve > 0` and clamping by `user_cap`.
 ///
-/// Shared by unwired UMA (`UnwiredUnified`) and macOS wired unified Metal
-/// (`WiredUnified` `unified_host_ram`) under `FitMode::Stable` so static
-/// assessment never budgets combined `device + host` footprint into RAM the OS
-/// itself requires (#620).
+/// Shared by unwired UMA (`UnwiredUnified`), macOS wired unified Metal
+/// (`WiredUnified` `unified_host_ram`), and split discrete GPU pinned host
+/// staging (`StoreReserveKind::Host` in `MemoryBudget`) so static assessment
+/// never budgets unreclaimable footprint into RAM the OS itself requires
+/// (#620, #822).
 pub(crate) fn static_os_ram_usable(
     os_ram: u64,
     host_user_reserve: u64,
@@ -324,7 +428,7 @@ pub(crate) fn static_os_ram_usable(
 ) -> u64 {
     let raw_os_ram = os_ram.saturating_add(host_user_reserve);
     let remaining_os_reserve =
-        unwired_uma_os_reserve(raw_os_ram).saturating_sub(host_user_reserve);
+        host_os_working_set_reserve(raw_os_ram).saturating_sub(host_user_reserve);
     let os_usable = os_ram.saturating_sub(remaining_os_reserve);
     user_cap.map_or(os_usable, |cap| os_usable.min(cap))
 }
@@ -481,7 +585,13 @@ pub struct StoreReservePolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreReserveKind {
     /// Plain host RAM (CPU or discrete GPU staging/host-tier store).
-    Host { reclaim_band: u64 },
+    Host {
+        reclaim_band: u64,
+        /// Remaining OS working-set headroom preserved in immediate supply for
+        /// unreclaimable pinned host allocations ([`remaining_pinned_os_reserve`]),
+        /// never deducted from pageable `resident_budget`.
+        pinned_os_reserve: u64,
+    },
     /// Wired unified GPU (macOS Metal `HostGrant::Wired`).
     WiredUnified { reclaim_band: u64, wired_limit: u64 },
     /// Unwired unified GPU (Linux/Windows CUDA/Vulkan UMA `HostLimit` / `HostBudget`)
@@ -491,6 +601,10 @@ pub enum StoreReserveKind {
     Discrete {
         policy: DiscreteCacheReservePolicy,
         fixed_reserve: u64,
+        /// Structural OS/WDDM local VRAM reserve deducted from static capacity
+        /// ([`wddm_local_os_reserve`] minus any explicit `--vram-reserve` on
+        /// `WddmLocal`; `0` on `Fixed` and `TtmSpill`).
+        os_reserve: u64,
     },
 }
 
@@ -601,12 +715,31 @@ pub struct LiveIncrementalInput {
 }
 
 impl StoreReservePolicy {
-    /// Construct a plain host-RAM reserve policy.
-    pub const fn host(reclaim_band: u64, max_allocation_bytes: u64) -> Self {
+    /// Construct a plain host-RAM reserve policy with explicit OS `reclaim_band`
+    /// and remaining pinned OS working-set reserve `pinned_os_reserve`.
+    pub const fn host(
+        reclaim_band: u64,
+        pinned_os_reserve: u64,
+        max_allocation_bytes: u64,
+    ) -> Self {
         Self {
-            kind: StoreReserveKind::Host { reclaim_band },
+            kind: StoreReserveKind::Host {
+                reclaim_band,
+                pinned_os_reserve,
+            },
             max_allocation_bytes,
         }
+    }
+
+    /// Derive a plain host-RAM reserve policy directly from `sample`, computing
+    /// `pinned_os_reserve = remaining_pinned_os_reserve(sample)` without
+    /// double-counting `applied_floor` or `--ram-reserve`.
+    pub fn host_for_sample(sample: &HostSample, max_allocation_bytes: u64) -> Self {
+        Self::host(
+            sample.reclaim_band,
+            remaining_pinned_os_reserve(sample),
+            max_allocation_bytes,
+        )
     }
 
     /// Derive the device store's reserve policy and any OS-unmanaged dedicated
@@ -628,9 +761,10 @@ impl StoreReservePolicy {
     }
 
     /// Derive the device store's reserve policy and any OS-unmanaged dedicated
-    /// carve-out bytes, accounting for configured `device_limit` so discrete
-    /// CUDA's default fixed elastic headroom does not double-reserve on top of
-    /// an explicit user `reserve_bytes`.
+    /// carve-out bytes, accounting for configured `device_limit` so Windows
+    /// WDDM's static `os_reserve` does not double-reserve on top of an explicit
+    /// user `reserve_bytes`, while discrete CUDA's `fixed_reserve` keeps its
+    /// elastic cushion intact below the `reserve_bytes`-shifted budget (#982).
     pub fn from_executor_with_limits(
         topology: &DeviceTopology,
         executor: &Executor,
@@ -648,18 +782,20 @@ impl StoreReservePolicy {
                 .and_then(|id| topology.access_path(*id))
                 .and_then(|path| topology.store(path.store()))
                 .map_or(device_stable_bytes, |s| s.capacity().value);
-            let fixed_reserve = match (policy, executor.backend()) {
-                (DiscreteCacheReservePolicy::Fixed, BackendName::Cuda) => {
-                    discrete_cuda_elastic_headroom(physical_vram)
-                        .saturating_sub(device_limit.reserve_bytes.unwrap_or(0))
+            let reserve_bytes = device_limit.reserve_bytes.unwrap_or(0);
+            let fixed_reserve = policy.fixed_elastic_reserve(executor, physical_vram, reserve_bytes);
+            let os_reserve = match policy {
+                DiscreteCacheReservePolicy::WddmLocal => {
+                    wddm_local_os_reserve(physical_vram).saturating_sub(reserve_bytes)
                 }
-                _ => 0,
+                DiscreteCacheReservePolicy::Fixed | DiscreteCacheReservePolicy::TtmSpill => 0,
             };
             return (
                 Self {
                     kind: StoreReserveKind::Discrete {
                         policy,
                         fixed_reserve,
+                        os_reserve,
                     },
                     max_allocation_bytes,
                 },
@@ -729,6 +865,7 @@ impl StoreReservePolicy {
             },
             _ => StoreReserveKind::Host {
                 reclaim_band: host.reclaim_band,
+                pinned_os_reserve: remaining_pinned_os_reserve(host),
             },
         };
 
@@ -744,7 +881,12 @@ impl StoreReservePolicy {
     /// Return a copy with an updated OS `reclaim_band` (for fresh host samples).
     pub const fn with_reclaim_band(mut self, reclaim_band: u64) -> Self {
         self.kind = match self.kind {
-            StoreReserveKind::Host { .. } => StoreReserveKind::Host { reclaim_band },
+            StoreReserveKind::Host {
+                pinned_os_reserve, ..
+            } => StoreReserveKind::Host {
+                reclaim_band,
+                pinned_os_reserve,
+            },
             StoreReserveKind::WiredUnified { wired_limit, .. } => StoreReserveKind::WiredUnified {
                 reclaim_band,
                 wired_limit,
@@ -782,13 +924,30 @@ impl StoreReservePolicy {
         )
     }
 
+    /// OS active reclaim band (`0` on discrete device stores), separate from
+    /// any pinned OS working-set reserve.
+    pub const fn reclaim_band(&self) -> u64 {
+        match self.kind {
+            StoreReserveKind::Host { reclaim_band, .. }
+            | StoreReserveKind::WiredUnified { reclaim_band, .. }
+            | StoreReserveKind::UnwiredUnified { reclaim_band, .. } => reclaim_band,
+            StoreReserveKind::Discrete { .. } => 0,
+        }
+    }
+
     /// OS/container reserve preserved in immediate supply for unreclaimable
-    /// pinned/wired host allocations (`scarcity_threshold(reclaim_band, unit, 0)`
-    /// on host-backed stores, `0` on discrete device stores).
+    /// pinned/wired host allocations (`pinned_os_reserve + reclaim_band + unit`
+    /// on plain host stores, `reclaim_band + unit` on unified GPU stores, `0`
+    /// on discrete device stores).
     pub const fn pinned_reserve(&self, unit: u64) -> u64 {
         match self.kind {
-            StoreReserveKind::Host { reclaim_band }
-            | StoreReserveKind::WiredUnified { reclaim_band, .. }
+            StoreReserveKind::Host {
+                reclaim_band,
+                pinned_os_reserve,
+            } => pinned_os_reserve
+                .saturating_add(reclaim_band)
+                .saturating_add(unit),
+            StoreReserveKind::WiredUnified { reclaim_band, .. }
             | StoreReserveKind::UnwiredUnified { reclaim_band, .. } => {
                 reclaim_band.saturating_add(unit)
             }
@@ -828,11 +987,14 @@ impl StoreReservePolicy {
     /// `stable_bytes`, OS-managed host RAM `os_ram`, and any OS-unmanaged BIOS
     /// carve-out `dedicated`:
     /// - `WiredUnified`: `stable_bytes - wired_execution_reserve()`.
-    /// - `UnwiredUnified`: `min(stable_bytes, dedicated + (os_ram - unwired_uma_os_reserve(os_ram)))`
+    /// - `UnwiredUnified`: `min(stable_bytes, dedicated + (os_ram - host_os_working_set_reserve(os_ram)))`
     ///   (bounds only the host-backed portion by OS working-set headroom while
     ///   preserving OS-unmanaged BIOS carve-outs; `compute()` then deducts
     ///   `cache_reserve` once).
-    /// - `Host` / `Discrete`: `stable_bytes`.
+    /// - `Host`: `stable_bytes`.
+    /// - `Discrete`: `stable_bytes.saturating_sub(os_reserve)` (deducts
+    ///   [`wddm_local_os_reserve`] on Windows WDDM without double-subtracting
+    ///   `--vram-reserve`; `0` on non-WDDM `Fixed`/`TtmSpill`).
     pub fn static_pre_cache_capacity(&self, stable_bytes: u64, os_ram: u64, dedicated: u64) -> u64 {
         self.static_pre_cache_capacity_with_limits(stable_bytes, os_ram, dedicated, 0, None)
     }
@@ -861,7 +1023,10 @@ impl StoreReservePolicy {
                 let host_ceiling = dedicated.saturating_add(os_usable);
                 stable_bytes.min(host_ceiling)
             }
-            StoreReserveKind::Host { .. } | StoreReserveKind::Discrete { .. } => stable_bytes,
+            StoreReserveKind::Discrete { os_reserve, .. } => {
+                stable_bytes.saturating_sub(os_reserve)
+            }
+            StoreReserveKind::Host { .. } => stable_bytes,
         };
         user_cap.map_or(base, |cap| base.min(cap))
     }
@@ -912,8 +1077,12 @@ impl StoreReservePolicy {
         let clamp_cap = |bytes: u64| input.user_cap.map_or(bytes, |cap| bytes.min(cap));
         let resident_budget = clamp_cap(input.budget);
         match self.kind {
-            StoreReserveKind::Host { reclaim_band } => {
-                let pinned_reserve = scarcity_threshold(reclaim_band, input.unit, 0);
+            StoreReserveKind::Host {
+                reclaim_band,
+                pinned_os_reserve,
+            } => {
+                let pinned_reserve = pinned_os_reserve
+                    .saturating_add(scarcity_threshold(reclaim_band, input.unit, 0));
                 let pinned_supply = input.immediate_budget.saturating_sub(pinned_reserve);
                 let pinned_budget = clamp_cap(
                     input
@@ -998,11 +1167,18 @@ impl StoreReservePolicy {
                             .saturating_sub(input.unit),
                     );
                 }
-                let unwired_cap = clamp_cap(unwired_cap);
+                let resident_budget = clamp_cap(unwired_cap);
+                let elastic_bank_budget = match input.user_cap {
+                    Some(cap) => {
+                        let cap_safe = unwired_user_cap_safe(cap, cache_reserve, input.unit);
+                        resident_budget.min(cap_safe)
+                    }
+                    None => resident_budget,
+                };
                 StoreHeadroom {
-                    resident_budget: unwired_cap,
-                    elastic_bank_budget: unwired_cap,
-                    elastic_bank_hold_ceiling: unwired_cap,
+                    resident_budget,
+                    elastic_bank_budget,
+                    elastic_bank_hold_ceiling: elastic_bank_budget,
                     pinned_budget,
                     max_allocation_bytes: self.max_allocation_bytes,
                 }
@@ -1010,10 +1186,28 @@ impl StoreReservePolicy {
             StoreReserveKind::Discrete {
                 policy,
                 fixed_reserve,
+                ..
             } => {
-                let elastic_bank_budget = clamp_cap(
-                    policy.safe_occupancy(input.total, input.others, input.budget, fixed_reserve),
-                );
+                let phys_safe =
+                    policy.safe_occupancy(input.total, input.others, input.budget, fixed_reserve);
+                let elastic_bank_budget = match input.user_cap {
+                    Some(cap) => {
+                        // A discrete user VRAM cap (`--vram-max` / per-GPU limit)
+                        // bounds total process VRAM. Callers pass the effective
+                        // cap (`raw_cap - own_untracked`), so enforce the discrete
+                        // elastic reserve below `cap` itself (with `others = 0` so
+                        // `own_untracked` is never double-counted) rather than
+                        // letting spare physical VRAM above `cap` absorb it.
+                        let cap_safe = policy.safe_occupancy(
+                            cap.min(input.total),
+                            0,
+                            cap,
+                            fixed_reserve.min(cap / 4),
+                        );
+                        phys_safe.min(cap_safe)
+                    }
+                    None => phys_safe,
+                };
                 StoreHeadroom {
                     resident_budget,
                     elastic_bank_budget,
@@ -1042,8 +1236,12 @@ impl StoreReservePolicy {
             None => live,
         };
         match self.kind {
-            StoreReserveKind::Host { reclaim_band } => {
-                let pinned_reserve = scarcity_threshold(reclaim_band, input.unit, 0);
+            StoreReserveKind::Host {
+                reclaim_band,
+                pinned_os_reserve,
+            } => {
+                let pinned_reserve = pinned_os_reserve
+                    .saturating_add(scarcity_threshold(reclaim_band, input.unit, 0));
                 let reserve = i128::from(pinned_reserve)
                     .saturating_add(i128::from(input.rise))
                     .saturating_add(i128::from(demand))
@@ -1092,19 +1290,35 @@ impl StoreReservePolicy {
                         .saturating_sub(used_and_demand);
                     live = live.min(grant_room);
                 }
+                if let Some(user_cap) = input.user_cap {
+                    let cap_safe = unwired_user_cap_safe(user_cap, cache_reserve, input.unit);
+                    live = live.min(cap_safe.saturating_sub(used_and_demand));
+                }
                 apply_cap(live)
             }
             StoreReserveKind::Discrete {
                 policy,
                 fixed_reserve,
+                ..
             } => {
                 let (live_budget, live_left) = input.discrete_live.unwrap_or((0, 0));
                 let safe = policy.safe_occupancy(input.total, input.others, live_budget, fixed_reserve);
                 let reserve = live_budget.saturating_sub(safe);
-                let live = live_left
+                let mut live = live_left
                     .saturating_sub(reserve)
                     .saturating_sub(input.rise)
                     .saturating_sub(demand);
+                if let Some(user_cap) = input.user_cap {
+                    // `user_cap` is already the effective cap (`raw_cap - own_untracked`);
+                    // pass `others = 0` so `own_untracked` is never double-counted.
+                    let cap_safe = policy.safe_occupancy(
+                        user_cap.min(input.total),
+                        0,
+                        user_cap,
+                        fixed_reserve.min(user_cap / 4),
+                    );
+                    live = live.min(cap_safe.saturating_sub(used_and_demand));
+                }
                 apply_cap(live)
             }
         }
@@ -1138,13 +1352,69 @@ mod tests {
 
     #[test]
     fn host_policy_computes_pinned_scarcity_and_preserves_resident_budget() {
-        let policy = StoreReservePolicy::host(256 * MIB, 64 * GIB);
+        let policy = StoreReservePolicy::host(256 * MIB, 6 * GIB, 64 * GIB);
         let input = base_input(64 * GIB, 40 * GIB, 32 * GIB);
         let h = policy.compute(input);
+        // Pageable CPU resident/elastic budgets are never penalized by pinned_os_reserve.
         assert_eq!(h.resident_budget, 40 * GIB);
         assert_eq!(h.elastic_bank_budget, 40 * GIB);
-        assert_eq!(h.pinned_budget, 32 * GIB - (256 * MIB + 64 * MIB));
+        // Pinned host budget preserves pinned_os_reserve + reclaim_band + unit.
+        assert_eq!(h.pinned_budget, 32 * GIB - (6 * GIB + 256 * MIB + 64 * MIB));
+        assert_eq!(policy.reclaim_band(), 256 * MIB);
+        assert_eq!(policy.pinned_reserve(64 * MIB), 6 * GIB + 256 * MIB + 64 * MIB);
         assert_eq!(h.max_allocation_bytes, 64 * GIB);
+    }
+
+    #[test]
+    fn host_pinned_os_reserve_leaves_8g_on_125g_without_double_counting_ram_reserve() {
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let make_125g = |applied_floor: u64, user_reserve: u64| HostSample {
+            at: now,
+            page_bytes: 4096,
+            total: 125 * GIB - user_reserve,
+            supply: seismic::Supply {
+                free_beyond_target: (100 * GIB - applied_floor - user_reserve) as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 128 * MIB,
+            counted: seismic::Counted { at: now, lag: Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: Some(PressureLevel::Normal),
+            psi_stall_us: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            applied_floor,
+            user_reserve,
+            user_cap: None,
+            commit_headroom: None,
+        };
+
+        // 1. Automatic mode on 125 GiB Linux (2 GiB oom_floor): remaining pinned OS
+        //    reserve is 6 GiB -> 2 GiB (applied_floor) + 6 GiB = 8 GiB untouched!
+        let auto = make_125g(2 * GIB, 0);
+        assert_eq!(remaining_pinned_os_reserve(&auto), 6 * GIB);
+        let auto_policy = StoreReservePolicy::host_for_sample(&auto, 125 * GIB);
+        assert_eq!(auto_policy.reclaim_band(), 128 * MIB);
+        assert_eq!(auto_policy.pinned_reserve(200 * MIB), 6 * GIB + 128 * MIB + 200 * MIB);
+
+        // 2. Explicit `--ram-reserve 24GB` (2 GiB floor + 22 GiB user_reserve = 24 GiB):
+        //    remaining pinned OS reserve is 0 -> zero double-reservation!
+        let reserved_24 = make_125g(2 * GIB, 22 * GIB);
+        assert_eq!(remaining_pinned_os_reserve(&reserved_24), 0);
+        let reserved_policy = StoreReservePolicy::host_for_sample(&reserved_24, 125 * GIB);
+        assert_eq!(reserved_policy.pinned_reserve(200 * MIB), 128 * MIB + 200 * MIB);
+
+        // 3. Explicit `--ram-reserve 5GB` (2 GiB floor + 3 GiB user_reserve = 5 GiB):
+        //    remaining pinned OS reserve is 3 GiB -> total 8 GiB untouched!
+        let reserved_5 = make_125g(2 * GIB, 3 * GIB);
+        assert_eq!(remaining_pinned_os_reserve(&reserved_5), 3 * GIB);
     }
 
     #[test]
@@ -1249,23 +1519,30 @@ mod tests {
             expected_base - 3 * GIB
         );
 
-        // Standing `cap` and `user_cap` still bound headroom strictly.
+        // Standing `cap` and `user_cap` still bound headroom strictly, and
+        // `user_cap` enforces `cache_reserve + unit` below the cap itself
+        // (#961 §6.7, #355).
         let mut with_cap = base_live;
         with_cap.cap = Some(40 * GIB + 256 * MIB + 512 * MIB + GIB);
         assert_eq!(policy.live_incremental_headroom(with_cap), GIB);
+        // Tight `user_cap` leaving only 512 MiB (< cache_reserve + unit) admits 0 growth.
         with_cap.user_cap = Some(40 * GIB + 256 * MIB + 512 * MIB + 512 * MIB);
+        assert_eq!(policy.live_incremental_headroom(with_cap), 0);
+        // `user_cap` leaving `cache_reserve + unit + 512 MiB` admits exactly 512 MiB.
+        with_cap.user_cap =
+            Some(40 * GIB + 256 * MIB + 512 * MIB + cache_reserve + 64 * MIB + 512 * MIB);
         assert_eq!(policy.live_incremental_headroom(with_cap), 512 * MIB);
     }
 
     #[test]
     fn unwired_uma_os_and_fallback_reserves_are_monotone_continuous_and_non_zero() {
-        assert_eq!(unwired_uma_os_reserve(0), 0);
-        assert_eq!(unwired_uma_os_reserve(4 * GIB), GIB);
-        assert_eq!(unwired_uma_os_reserve(8 * GIB), 2 * GIB);
-        assert_eq!(unwired_uma_os_reserve(16 * GIB), 2 * GIB);
-        assert_eq!(unwired_uma_os_reserve(32 * GIB), 4 * GIB);
-        assert_eq!(unwired_uma_os_reserve(64 * GIB), 8 * GIB);
-        assert_eq!(unwired_uma_os_reserve(128 * GIB), 8 * GIB);
+        assert_eq!(host_os_working_set_reserve(0), 0);
+        assert_eq!(host_os_working_set_reserve(4 * GIB), GIB);
+        assert_eq!(host_os_working_set_reserve(8 * GIB), 2 * GIB);
+        assert_eq!(host_os_working_set_reserve(16 * GIB), 2 * GIB);
+        assert_eq!(host_os_working_set_reserve(32 * GIB), 4 * GIB);
+        assert_eq!(host_os_working_set_reserve(64 * GIB), 8 * GIB);
+        assert_eq!(host_os_working_set_reserve(128 * GIB), 8 * GIB);
 
         assert_eq!(unwired_uma_fallback_reserve(0), 0);
         assert_eq!(unwired_uma_fallback_reserve(512 * MIB), 128 * MIB);
@@ -1296,7 +1573,7 @@ mod tests {
         ];
         for pair in samples.windows(2) {
             let (lo, hi) = (pair[0], pair[1]);
-            for f in [unwired_uma_os_reserve, unwired_uma_fallback_reserve] {
+            for f in [host_os_working_set_reserve, unwired_uma_fallback_reserve] {
                 let r_lo = f(lo);
                 let r_hi = f(hi);
                 assert!(r_lo <= r_hi, "reserve must be non-decreasing across {lo} -> {hi}");
@@ -1334,6 +1611,7 @@ mod tests {
             kind: StoreReserveKind::Discrete {
                 policy: DiscreteCacheReservePolicy::Fixed,
                 fixed_reserve: 300 * MIB,
+                os_reserve: 0,
             },
             max_allocation_bytes: total,
         }
@@ -1345,6 +1623,7 @@ mod tests {
             kind: StoreReserveKind::Discrete {
                 policy: DiscreteCacheReservePolicy::WddmLocal,
                 fixed_reserve: 0,
+                os_reserve: wddm_local_os_reserve(total),
             },
             max_allocation_bytes: total,
         }
@@ -1358,6 +1637,7 @@ mod tests {
             kind: StoreReserveKind::Discrete {
                 policy: DiscreteCacheReservePolicy::TtmSpill,
                 fixed_reserve: 0,
+                os_reserve: 0,
             },
             max_allocation_bytes: total,
         }
@@ -1375,5 +1655,223 @@ mod tests {
         assert_eq!(discrete_cuda_elastic_headroom(16 * GIB), 512 * MIB);
         assert_eq!(discrete_cuda_elastic_headroom(32 * GIB), 512 * MIB);
         assert_eq!(discrete_cuda_elastic_headroom(512 * MIB), 128 * MIB);
+    }
+
+    #[test]
+    fn wddm_local_os_reserve_scales_monotonically_across_vram_tiers() {
+        assert_eq!(wddm_local_os_reserve(0), 0);
+        assert_eq!(wddm_local_os_reserve(GIB), 256 * MIB);
+        assert_eq!(wddm_local_os_reserve(2 * GIB), 512 * MIB);
+        assert_eq!(wddm_local_os_reserve(4 * GIB), 512 * MIB);
+        // win-a10 (7.12 GiB = 7_644_119_040 B) -> static 6_688_604_160 B (~6.69 GB)
+        let win_a10 = 7_644_119_040u64;
+        assert_eq!(wddm_local_os_reserve(win_a10), win_a10 / 8);
+        assert_eq!(win_a10 - wddm_local_os_reserve(win_a10), 6_688_604_160);
+        // w11-v710 (8.50 GiB = 9_126_805_504 B) -> static 7_985_954_816 B (~7.99 GB)
+        let v710 = 9_126_805_504u64;
+        assert_eq!(wddm_local_os_reserve(v710), v710 / 8);
+        assert_eq!(v710 - wddm_local_os_reserve(v710), 7_985_954_816);
+        assert_eq!(wddm_local_os_reserve(16 * GIB), 2 * GIB);
+        assert_eq!(wddm_local_os_reserve(24 * GIB), 3 * GIB);
+        assert_eq!(wddm_local_os_reserve(32 * GIB), 3 * GIB);
+
+        let samples = [
+            0,
+            512 * MIB,
+            GIB,
+            2 * GIB,
+            4 * GIB - 1,
+            4 * GIB,
+            4 * GIB + 1,
+            win_a10,
+            8 * GIB,
+            v710,
+            16 * GIB,
+            24 * GIB - 1,
+            24 * GIB,
+            24 * GIB + 1,
+            32 * GIB,
+        ];
+        for pair in samples.windows(2) {
+            let (lo, hi) = (pair[0], pair[1]);
+            let r_lo = wddm_local_os_reserve(lo);
+            let r_hi = wddm_local_os_reserve(hi);
+            assert!(r_lo <= r_hi, "reserve must be non-decreasing across {lo} -> {hi}");
+            assert!(lo - r_lo <= hi - r_hi, "usable must be non-decreasing across {lo} -> {hi}");
+        }
+    }
+
+    /// Setting a discrete `--vram-max` user cap below physical VRAM (e.g.
+    /// `12 GiB` or `8 GiB` on a `24 GiB` card) must still reserve discrete
+    /// elastic headroom below `user_cap` so untracked driver/collective pools
+    /// do not push total process VRAM past the configured cap.
+    #[test]
+    fn discrete_user_cap_applies_elastic_reserve_below_cap() {
+        let total = 24 * GIB;
+        let others = 400 * MIB;
+        let budget = total - others;
+        let fixed_reserve = discrete_cuda_elastic_headroom(total);
+
+        for cap in [12 * GIB, 8 * GIB] {
+            let input = StoreHeadroomInput {
+                total,
+                capacity: cap,
+                budget,
+                supply_budget: budget,
+                immediate_budget: budget,
+                others,
+                grant: None,
+                unit: 64 * MIB,
+                guarantee: 0,
+                cap: None,
+                user_cap: Some(cap),
+                pressure: None,
+                allow_critical_veto: true,
+            };
+            let h = StoreReservePolicy {
+                kind: StoreReserveKind::Discrete {
+                    policy: DiscreteCacheReservePolicy::Fixed,
+                    fixed_reserve,
+                    os_reserve: 0,
+                },
+                max_allocation_bytes: total,
+            }
+            .compute(input);
+            assert_eq!(h.resident_budget, cap);
+            assert!(
+                h.elastic_bank_budget <= cap - fixed_reserve,
+                "discrete elastic_bank_budget ({}) under user_cap ({cap}) must reserve at least fixed_reserve ({fixed_reserve}) below cap",
+                h.elastic_bank_budget
+            );
+            assert_eq!(h.elastic_bank_hold_ceiling, h.elastic_bank_budget);
+        }
+    }
+
+    /// Regression for issue #954 (Windows 11 Arc A750, 16 GB RAM, 8 GB VRAM):
+    /// `remaining_pinned_os_reserve` must return `0` on Windows WDDM host samples
+    /// (`commit_headroom.is_some()`), where shared host-tier allocations are
+    /// backed by Windows commit/pagefile and already guarded by
+    /// `wddm_non_local_reserve` + `windows_floor`, while preserving #822's full
+    /// 2-8 GiB OS working-set reserve on Linux (`commit_headroom.is_none()`).
+    #[test]
+    fn windows_wddm_host_sample_skips_linux_pinned_os_reserve_while_preserving_linux_822() {
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let mk = |total: u64, applied_floor: u64, commit_headroom: Option<u64>| HostSample {
+            at: now,
+            page_bytes: 4096,
+            total,
+            supply: seismic::Supply {
+                free_beyond_target: (total / 2) as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted { at: now, lag: Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: Some(PressureLevel::Normal),
+            psi_stall_us: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            applied_floor,
+            user_reserve: 0,
+            user_cap: None,
+            commit_headroom,
+        };
+
+        // #954: Windows 11 16 GiB RAM + 48.7 GB pagefile commit headroom, 128 MiB windows_floor.
+        let win_16g = mk(16 * GIB, 128 * MIB, Some(48_727_157_376));
+        assert_eq!(remaining_pinned_os_reserve(&win_16g), 0);
+        let win_policy = StoreReservePolicy::host_for_sample(&win_16g, 16 * GIB);
+        assert_eq!(win_policy.pinned_reserve(4 * MIB), 4 * MIB);
+
+        // Windows 11 32 GiB / 64 GiB RAM likewise skip Linux's pinned OS reserve.
+        assert_eq!(remaining_pinned_os_reserve(&mk(32 * GIB, 256 * MIB, Some(60 * GIB))), 0);
+        assert_eq!(remaining_pinned_os_reserve(&mk(64 * GIB, 512 * MIB, Some(80 * GIB))), 0);
+
+        // #822 Linux (commit_headroom == None) keeps exact 8 GiB - 2 GiB = 6 GiB remaining.
+        let linux_125g = mk(125 * GIB, 2 * GIB, None);
+        assert_eq!(remaining_pinned_os_reserve(&linux_125g), 6 * GIB);
+    }
+
+    /// Regression for #961 §6.7 (`@tomzhi` 32 GB Arc B370 with `--ram-max 16G`)
+    /// and #355 (24 GB Windows UMA with `memoryLimits.host.maxBytes = 11 GB`):
+    /// `UnwiredUnified` must enforce `cache_reserve.min(cap / 4) + unit` below
+    /// `user_cap` itself across `compute` (`elastic_bank_budget`,
+    /// `elastic_bank_hold_ceiling`) and `live_incremental_headroom` (mirroring
+    /// `Discrete`'s `cap_safe`), so spare physical RAM above `user_cap` never
+    /// lets the elastic bank pack to 99.8% of `user_cap` and starve prefill or
+    /// `HostStaging`.
+    #[test]
+    fn unwired_unified_user_cap_enforces_cache_reserve_and_unit_below_cap() {
+        let unit = 32 * MIB;
+
+        // 1. #961 §6.7: 32 GiB Windows Arc B370 with `--ram-max 16G`.
+        let cache_32g = windows_uma_bank_reserve(32 * GIB); // 1 GiB
+        let policy_32g = StoreReservePolicy {
+            kind: StoreReserveKind::UnwiredUnified {
+                cache_reserve: cache_32g,
+                reclaim_band: 0,
+            },
+            max_allocation_bytes: 32 * GIB,
+        };
+        let mut input_32g = base_input(32 * GIB, 25 * GIB, 22 * GIB);
+        input_32g.grant = Some(26 * GIB);
+        input_32g.unit = unit;
+        input_32g.user_cap = Some(16 * GIB);
+        let h_32g = policy_32g.compute(input_32g);
+        assert_eq!(h_32g.resident_budget, 16 * GIB);
+        assert_eq!(h_32g.elastic_bank_budget, 16 * GIB - cache_32g - unit);
+        assert_eq!(h_32g.elastic_bank_hold_ceiling, h_32g.elastic_bank_budget);
+
+        // Live incremental headroom stops elastic bank growth at `16 GiB - cache_reserve - unit`,
+        // never packing to 99.8% of 16 GiB even with 6 GiB of OS RAM still free.
+        let live_at_edge = LiveIncrementalInput {
+            immediate_supply: (6 * GIB) as i64,
+            pressure: Some(PressureLevel::Normal),
+            allow_pressure_veto: true,
+            unit,
+            rise: 0,
+            allocated: 16 * GIB - cache_32g - unit,
+            credited: 0,
+            competing_unbacked: 0,
+            extra_demand: 0,
+            newly_evicted: 0,
+            wired_room: None,
+            grant: Some(26 * GIB),
+            cap: None,
+            user_cap: Some(16 * GIB),
+            discrete_live: None,
+            total: 32 * GIB,
+            others: 10 * GIB,
+        };
+        assert_eq!(policy_32g.live_incremental_headroom(live_at_edge), 0);
+
+        // 2. #355: 24 GiB Windows UMA with `maxBytes = 11 GB` (11,811,160,064 B).
+        let cap_11g: u64 = 11_811_160_064;
+        let cache_24g = windows_uma_bank_reserve(24 * GIB); // 768 MiB
+        let policy_24g = StoreReservePolicy {
+            kind: StoreReserveKind::UnwiredUnified {
+                cache_reserve: cache_24g,
+                reclaim_band: 0,
+            },
+            max_allocation_bytes: 24 * GIB,
+        };
+        let mut input_24g = base_input(24 * GIB, 18 * GIB, 16 * GIB);
+        input_24g.grant = Some(18 * GIB);
+        input_24g.unit = unit;
+        input_24g.user_cap = Some(cap_11g);
+        let h_24g = policy_24g.compute(input_24g);
+        assert_eq!(h_24g.resident_budget, cap_11g);
+        assert_eq!(h_24g.elastic_bank_budget, cap_11g - cache_24g - unit);
+        assert!(
+            cap_11g - h_24g.elastic_bank_budget >= cache_24g + unit,
+            "11 GB cap must keep >= cache_reserve + unit free for 32K/64K HostStaging"
+        );
     }
 }

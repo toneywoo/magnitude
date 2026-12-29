@@ -27,8 +27,9 @@ mod tests;
 
 pub use aperture::{
     discrete_host_aperture_reserve, discrete_host_aperture_usable,
-    unified_multi_heap_device_local_reserve, vulkan_non_device_local_submit_reserve,
-    wddm_non_local_headroom, wddm_non_local_reserve, wddm_non_local_room,
+    shared_discrete_host_aperture_share, unified_multi_heap_device_local_reserve,
+    vulkan_non_device_local_submit_reserve, wddm_non_local_headroom, wddm_non_local_reserve,
+    wddm_non_local_room, wddm_shared_aperture_multiplier,
 };
 pub use kind::{HostReads, Kind, KindMemory, KindReport, NativeKind, Reach};
 pub use limits::{parse_gpu_physical_identity, MemoryLimits, StoreMemoryLimit};
@@ -38,6 +39,7 @@ pub use model::{
     GrantKind, GrantSource, Host, Identity, InterconnectKind, KindId, Limits, NativeAllocations,
     PhysicalDevice, PhysicalDeviceId, PhysicalIdentity, Reported, ReportedBy, Revision, Store,
     StoreId, StoreIdentity, StoreKind, TransferPath, TransferPathId, VolumeId,
+    WDDM_TARGET_POOL_OBJECTS,
 };
 pub use placement::{
     is_secondary_window_heap, is_usable_unified_heap, mirrors_upload_to_device, place, Contract,

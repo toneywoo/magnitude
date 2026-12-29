@@ -23,6 +23,7 @@ import {
   DrafterCandidateSchema,
   DrafterChoiceSchema,
   DrafterTargetSchema,
+  DrafterWithheldReasonSchema,
   HuggingFaceRepositoryCheckSchema,
   HuggingFaceRepositoryIdSchema,
   HuggingFaceSearchQuerySchema,
@@ -35,6 +36,7 @@ import {
   ModelCatalogStateSchema,
   CountryCodeSchema,
   RecommendationsSchema,
+  SamplingDefaultsSchema,
 } from "../schemas/model-state"
 
 const GetServingUsage = Rpc.make("GetServingUsage", { payload: ServingUsageRequest, success: ServingUsageSnapshot }).pipe(replaySafe)
@@ -235,7 +237,11 @@ const AddHuggingFaceModel = Rpc.make("AddHuggingFaceModel", {
 /** Adds, changes, or turns off a custom model's drafter; downloads only the drafter when needed. */
 const SetModelDrafter = Rpc.make("SetModelDrafter", {
   payload: Schema.Struct({ modelId: ModelIdSchema, drafter: DrafterChoiceSchema }),
-  success: Schema.Struct({ drafter: optional(DrafterCandidateSchema), drafterDownloadStarted: Schema.Boolean }),
+  success: Schema.Struct({
+    drafter: optional(DrafterCandidateSchema),
+    drafterDownloadStarted: Schema.Boolean,
+    withheldReason: Schema.optional(DrafterWithheldReasonSchema),
+  }),
   error: CustomModelMutationError,
 }).pipe(atMostOnce)
 
@@ -243,6 +249,20 @@ const SetModelDrafter = Rpc.make("SetModelDrafter", {
 const SetModelContext = Rpc.make("SetModelContext", {
   payload: Schema.Struct({ modelId: ModelIdSchema, context: ContextChoiceSchema }),
   success: Schema.Struct({ context: ContextChoiceSchema }),
+  error: CustomModelMutationError,
+}).pipe(atMostOnce)
+
+/** Reads a model's shared per-model sampling defaults (absent fields use engine defaults). */
+const GetModelSampling = Rpc.make("GetModelSampling", {
+  payload: Schema.Struct({ modelId: ModelIdSchema }),
+  success: Schema.Struct({ sampling: SamplingDefaultsSchema }),
+  error: CustomModelMutationError,
+}).pipe(replaySafe)
+
+/** Sets or resets a model's shared per-model sampling defaults across Chat, local API, and connected agents. */
+const SetModelSampling = Rpc.make("SetModelSampling", {
+  payload: Schema.Struct({ modelId: ModelIdSchema, sampling: SamplingDefaultsSchema }),
+  success: Schema.Struct({ sampling: SamplingDefaultsSchema }),
   error: CustomModelMutationError,
 }).pipe(atMostOnce)
 
@@ -300,6 +320,8 @@ export const Models = {
   addHuggingFaceModel: AddHuggingFaceModel,
   setModelDrafter: SetModelDrafter,
   setModelContext: SetModelContext,
+  getModelSampling: GetModelSampling,
+  setModelSampling: SetModelSampling,
   hideModel: HideModel,
   unhideModel: UnhideModel,
   addModelFolder: AddModelFolder,

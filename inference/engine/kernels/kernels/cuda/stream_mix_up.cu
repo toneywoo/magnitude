@@ -97,8 +97,14 @@ __device__ __forceinline__ void mix_up_collapsed(
     float *const smem_out = smem_inv + inv_floats;
 
     using Readers = typename projection::GemvPointReaders<false, W0, projection::NoWeight>::type;
-    using Points = typename projection::PointsOf<Readers>::type;
-    projection::stage_points(Readers{});
+    constexpr bool TRELLIS_OP = projection::TrellisWeightsOf<Readers>::any;
+    using Points = typename element::Select<
+        TRELLIS_OP, typename projection::TrellisOpPointsOf<projection::Op, Readers>::type,
+        typename projection::PointsOf<Readers>::type>::type;
+    if constexpr (TRELLIS_OP)
+        projection::stage_trellis_op_points<projection::Op>(Readers{});
+    else
+        projection::stage_points(Readers{});
 
     const W0 w0 = KERNEL_W0_AT(up_weight_ptr);
     const u32 warp = threadIdx.x / 32u;
@@ -227,7 +233,8 @@ __global__ void stream_mix_up_rht_stage(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #ifdef SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED
-__launch_bounds__((SEISMIC_DIM_S <= 4 ? SEISMIC_DIM_S : 4) * 32)
+__launch_bounds__((SEISMIC_DIM_S <= 4 ? SEISMIC_DIM_S : 4) * 32,
+                  (projection::IsTrellisWeight<packets::W0>::value && SEISMIC_DIM_S <= 4) ? 4 : 1)
 __global__ void stream_mix_up_collapsed(SEISMIC_KERNEL_PARAMS) {
     mix_up_collapsed<1>(seismic_words_value, SEISMIC_PTR(SEISMIC_BUFFER_LOW), SEISMIC_LOW_STRIDE_0,
                         SEISMIC_LOW_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_UP_WEIGHT),

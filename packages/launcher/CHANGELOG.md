@@ -1,5 +1,248 @@
 # @magnitudedev/cli
 
+## 0.3.58
+
+### Patch Changes
+
+- [#974](https://github.com/magnitudedev/magnitude/pull/974) [`89e3973`](https://github.com/magnitudedev/magnitude/commit/89e3973e611b25e6bee3cf21464229034c882240) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Fix a CUDA prefill stall when streamed experts convert while the driver's launch queue is full.
+
+- [`27205a6`](https://github.com/magnitudedev/magnitude/commit/27205a60345e8d8602e3d15078817469930a1899) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Add Desktop Interface Zoom (with application menu and keyboard shortcuts) and Chat Text Size settings in Display Settings.
+
+- [#960](https://github.com/magnitudedev/magnitude/pull/960) [`8e00cb6`](https://github.com/magnitudedev/magnitude/commit/8e00cb67411f20273fef14e928ccee2545a523c8) Thanks [@pro01-dev](https://github.com/pro01-dev)! - Chat can now edit part of a line when the file has curly quotes, long dashes or no-break spaces that the model typed as plain ones.
+
+- [#853](https://github.com/magnitudedev/magnitude/pull/853) [`3f2ab8b`](https://github.com/magnitudedev/magnitude/commit/3f2ab8b4fb98a0350b04e0a84ffa95bb4356da6c) Thanks [@TheDyXer](https://github.com/TheDyXer)! - Show a mixed-quant GGUF, such as a GSQ-RCO IQ3_S, under the type its header names when its weights average that size, instead of the type that holds the most bytes ([#609](https://github.com/magnitudedev/magnitude/issues/609))
+
+- [#855](https://github.com/magnitudedev/magnitude/pull/855) [`4e837af`](https://github.com/magnitudedev/magnitude/commit/4e837af1d8266077be31896cd5152fbe78cb35e0) Thanks [@TheDyXer](https://github.com/TheDyXer)! - Keep an interrupted model download when the service starts without a network, so it resumes on a later start, and offer "Download" for an added model whose files aren't here instead of showing "Measuring…" forever ([#674](https://github.com/magnitudedev/magnitude/issues/674))
+
+- [`e471f07`](https://github.com/magnitudedev/magnitude/commit/e471f0742cd190027c51d3f81cd2e6d2ca03c92c) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Replace vector and dynamic-mask `subgroupShuffleXor` reductions in Vulkan projection GEMV kernels with scalar `float` `subgroupShuffleXor` using compile-time literal masks for Qualcomm Adreno QGLC compatibility ([#688](https://github.com/magnitudedev/magnitude/issues/688))
+
+- [`2e2d1f0`](https://github.com/magnitudedev/magnitude/commit/2e2d1f0ab9957bd61167d8a6f645f2bac2cb7e75) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows WDDM and Linux unified-memory regressions causing premature `HostStaging` / `DeviceMemory` capacity exhaustion ([#961](https://github.com/magnitudedev/magnitude/issues/961), [#954](https://github.com/magnitudedev/magnitude/issues/954), [#355](https://github.com/magnitudedev/magnitude/issues/355)): decouple WDDM large-pool BDA packing (`WDDM_TARGET_POOL_OBJECTS`) from `least_object` and cap unified WDDM shared-heap submit reserves at 512 MiB; scope Linux/macOS `remaining_pinned_os_reserve` away from commit-backed Windows WDDM host samples; enforce `cache_reserve + unit` below `--ram-max` (`user_cap`) on `UnwiredUnified` stores; and track unfaulted own GPU allocations on `UnwiredUnified` ledgers so lazy Linux RADV GTT faulting on Request 1 never fabricates a false `RiseShort`.
+
+- [`46dc226`](https://github.com/magnitudedev/magnitude/commit/46dc226b33a3bb858f6120913c2a6f3eeefc5b7d) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix mid-submit transient capacity refusals (`has_issue_failure` after clean prefix drain and Vulkan `transient_refusals` after `Device::ended`) falsely marking GPU drain as failed and permanently aborting `StoredTable` instances, and normalize unified-memory capacity refusals away from `HostStaging` before formatting refusal or abort diagnostics ([#961](https://github.com/magnitudedev/magnitude/issues/961), [#954](https://github.com/magnitudedev/magnitude/issues/954), [#355](https://github.com/magnitudedev/magnitude/issues/355)).
+
+- [`27205a6`](https://github.com/magnitudedev/magnitude/commit/27205a60345e8d8602e3d15078817469930a1899) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Use `timeoutSeconds` for the agent shell tool and surface the applied timeout limit in chat tool output ([#970](https://github.com/magnitudedev/magnitude/issues/970)).
+
+- [`27205a6`](https://github.com/magnitudedev/magnitude/commit/27205a60345e8d8602e3d15078817469930a1899) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Recognize silent shared-fallback default reasoning efforts when discovering reasoning support from chat templates ([#971](https://github.com/magnitudedev/magnitude/issues/971)).
+
+- [`5f7d724`](https://github.com/magnitudedev/magnitude/commit/5f7d7243024f1a168dd15f160c006fc0b09bb2d5) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Floor `tier_copy_dma` `prefill_wait_progress` watchdog probes at `UNPRICED_PROGRESS` (60 s) so long-context prefill GPU compute does not false-positive against `Answers::longest` host I/O bounds ([#972](https://github.com/magnitudedev/magnitude/issues/972)), and log `device_free_bytes` and `device_evictable_bytes` separately in the `"loaded"` memory record to disambiguate unallocated room from evictable cache ([#865](https://github.com/magnitudedev/magnitude/issues/865)).
+
+- [`27205a6`](https://github.com/magnitudedev/magnitude/commit/27205a60345e8d8602e3d15078817469930a1899) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Show memory limit provenance (`auto`, global, or per-device), add `magnitude memory reset --device`, and fix single-GPU global override shadowing ([#975](https://github.com/magnitudedev/magnitude/issues/975)).
+
+- [`cf0ed24`](https://github.com/magnitudedev/magnitude/commit/cf0ed24b0d7563fc22f6c70a04d99105a9acdb8c) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix `attention_prefill_picks` violating the Vulkan kernel contract on Wave64 GPUs when `KS > 0` by replacing early `return;` exits inside `PREFILL_PICKS_INLINE`'s `do { ... } while (false)` macro with structured `if` blocks, and fix `uniformity::Analysis::steering` to report the lane-varying loop branch when preceded by a subgroup-uniform branch ([#978](https://github.com/magnitudedev/magnitude/issues/978)).
+
+- [`cfc7c63`](https://github.com/magnitudedev/magnitude/commit/cfc7c63525ba7bef6b80d7244e77f422cb3a74f6) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Preserve Linux discrete CUDA's elastic VRAM cushion when `--vram-reserve` is configured so first-prefill driver spikes do not falsely unload the model, and immediately fail in-flight requests on memory-pressure unload so clients never hang waiting on a stopped worker ([#982](https://github.com/magnitudedev/magnitude/issues/982)).
+
+- [#920](https://github.com/magnitudedev/magnitude/pull/920) [`df3b496`](https://github.com/magnitudedev/magnitude/commit/df3b496862c90c9bdfe600789c2b9663c0e3cc1f) Thanks [@rgoza1996](https://github.com/rgoza1996)! - Align ECMA-262 character class hyphen normalization and native grammar parsing adjacent to shorthand escapes (`\d`, `\D`, `\w`, `\W`, `\s`, `\S`) so valid tool schema patterns compile and enforce consistently ([#920](https://github.com/magnitudedev/magnitude/issues/920)).
+
+- [#952](https://github.com/magnitudedev/magnitude/pull/952) [`0e4b090`](https://github.com/magnitudedev/magnitude/commit/0e4b09006fb32b108117d7be38fadc3ae71c37c9) Thanks [@pro01-dev](https://github.com/pro01-dev)! - List the newest matching files first in Chat's file search, even when more than 500 match.
+
+- [#951](https://github.com/magnitudedev/magnitude/pull/951) [`a837b7a`](https://github.com/magnitudedev/magnitude/commit/a837b7a69f6630ae473378cd7710ff9cb1a083b3) Thanks [@pro01-dev](https://github.com/pro01-dev)! - Find files in Chat when the agent's glob starts with `./` or `../`.
+
+- [#955](https://github.com/magnitudedev/magnitude/pull/955) [`50dd77d`](https://github.com/magnitudedev/magnitude/commit/50dd77df7a5a93da7c00e33a0331c09329a400ce) Thanks [@maximus5684](https://github.com/maximus5684)! - Support unary minus in Jinja operand positions (including after keywords such as `else` and `not`) so chat templates using expressions like `... if condition else -1` parse and render cleanly ([#955](https://github.com/magnitudedev/magnitude/issues/955)).
+
+- [#404](https://github.com/magnitudedev/magnitude/pull/404) [`b36e571`](https://github.com/magnitudedev/magnitude/commit/b36e571d0b87a0d2ff689ba9f1cffe2fe4e0c6c0) Thanks [@adongwanai](https://github.com/adongwanai)! - Keep Magnitude running in the macOS menu bar when its windows are closed or it starts at login, and restore it to the Dock and app switcher when reopened.
+
+- [`fbde92b`](https://github.com/magnitudedev/magnitude/commit/fbde92b0f24c1c49dd31137baee195feccf8b898) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Stop synthesizing a `[THINK][/THINK]` prefill for `enable_thinking: false` on Mistral v15 (NemoChonk) templates so reasoning discovery honestly reports their native `["low", "high", "max"]` efforts and returns `CannotDisable` when reasoning is disabled, while preserving older Ministral 3 behavior.
+
+- [`27205a6`](https://github.com/magnitudedev/magnitude/commit/27205a60345e8d8602e3d15078817469930a1899) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Promote per-model sampling defaults to shared local-models configuration across the CLI, Desktop/Web model and chat settings, and OpenAI, Responses, and Anthropic serving endpoints ([#912](https://github.com/magnitudedev/magnitude/issues/912)).
+
+- [`27205a6`](https://github.com/magnitudedev/magnitude/commit/27205a60345e8d8602e3d15078817469930a1899) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Speed up model preparation ("Preparing model") and program walks by caching logical/offered entries and rendering only reachable launches.
+
+- [#964](https://github.com/magnitudedev/magnitude/pull/964) [`eddeb13`](https://github.com/magnitudedev/magnitude/commit/eddeb13107c6846fa055e8078d1bd2d70808db0f) Thanks [@devesh1011](https://github.com/devesh1011)! - Fix a chat failing turns in an endless loop when you send another message after one that was too long for the model
+
+- [#930](https://github.com/magnitudedev/magnitude/pull/930) [`c31742c`](https://github.com/magnitudedev/magnitude/commit/c31742ca7d0c21664fba6116199d179bfc1753da) Thanks [@tripleWhammy](https://github.com/tripleWhammy)! - Keep an endpoint a user sets in Cline or Claude Code after connecting, instead of replacing it when the model list changes and losing it.
+
+## 0.3.57
+
+### Patch Changes
+
+- [`69df72b`](https://github.com/magnitudedev/magnitude/commit/69df72bb8cf7ca2e156674b4f3640b3a98f0c182) Thanks [@anerli](https://github.com/anerli)! - Add Pure Elastic (`EQ1`–`EQ8`) native `token_embd` support with fused `RHT256` and per-row scales, strictly-nested Dual-Bank `EQ5`–`EQ8` with backward-compatible legacy `EQ6`/`EQ8` GGUF reading, and fix Metal threadgroup-memory sizing for high-plane Elastic projections on wide models.
+
+- [`4910005`](https://github.com/magnitudedev/magnitude/commit/491000530c6b3ab61f75055dbcffaa454d847c1c) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Accelerate Pure Elastic (`EQ1`–`EQ8`) decode across CUDA, Metal, Vulkan, and CPU via fused static `RHT256`/`WHT256`, CUDA/Metal Trellis `M=1` kernel optimizations, and fix tight-VRAM Windows WDDM static-assessment vs live-load budget mismatches and local drafter fit verdicts.
+
+## 0.3.56
+
+### Patch Changes
+
+- [`b6d7601`](https://github.com/magnitudedev/magnitude/commit/b6d7601681350a04ef3e6b4b3210d20c0e658412) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Add **Custom instructions** (`chatInstructions`) in **Settings → Chat** to append persistent user instructions to every chat message, and support an optional `chatSystemPrompt` base system prompt override in `config.json` ([#875](https://github.com/magnitudedev/magnitude/issues/875), [#890](https://github.com/magnitudedev/magnitude/issues/890)).
+
+- [#938](https://github.com/magnitudedev/magnitude/pull/938) [`da1cca4`](https://github.com/magnitudedev/magnitude/commit/da1cca46c720d57b67a970deb431880eb68ac81a) Thanks [@kuldeeprajput-dev](https://github.com/kuldeeprajput-dev)! - Include the selected drafter in fixed-context memory checks when adding a Hugging Face model.
+
+- [#953](https://github.com/magnitudedev/magnitude/pull/953) [`1167ad9`](https://github.com/magnitudedev/magnitude/commit/1167ad93d978e7e85fa8539018cce43e3d292945) Thanks [@pro01-dev](https://github.com/pro01-dev)! - Keep `config.json` and `auth.json` as symbolic links when Magnitude saves settings.
+
+- [#936](https://github.com/magnitudedev/magnitude/pull/936) [`d1976b2`](https://github.com/magnitudedev/magnitude/commit/d1976b223d515b15bbe57e5846dc683897050e29) Thanks [@kuldeeprajput-dev](https://github.com/kuldeeprajput-dev)! - Keep the desktop updater available after a failed shutdown and preserve the original action when retrying.
+
+- [`4a4a598`](https://github.com/magnitudedev/magnitude/commit/4a4a598731cfbf3563c36ed4f28aec149ae09916) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix a 0.3.55 Vulkan regression that disqualified Qualcomm Adreno GPUs at startup by splitting `inline_calls` into `InlineOnly` for Qualcomm Adreno (preserving canonical non-SSA loops) vs `InlineAndOptimize` for Mesa RADV and Intel ANV, and bump the Vulkan probe revision to 12 so affected Adreno devices automatically re-probe ([#688](https://github.com/magnitudedev/magnitude/issues/688)).
+
+- [`8ae65bc`](https://github.com/magnitudedev/magnitude/commit/8ae65bc4303fbab8c78dce8db0d85446c08a6c2a) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Gate `stray_reasoning_close` strictly on `reasoning_closed_in_prefix` in the `lfm2`, `kimi-k2`, `qwen3-coder`, and generic autoparser native chat parsers so fixed-thinking templates that ignore `enable_thinking` (such as `LFM2.5-1.2B-Thinking` and `Kimi-K2-Thinking`) no longer produce a distinct parser on `enable_thinking: false` or falsely report a disabled `"none"` reasoning mode ([#918](https://github.com/magnitudedev/magnitude/issues/918)).
+
+- [`93be62d`](https://github.com/magnitudedev/magnitude/commit/93be62d960d1336acad2b7679b198ee413cb8b3e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Filter Windows Indirect Display (IddCx) virtual displays and WDDM display-only (KMDOD) adapters via `D3DKMT_ADAPTERTYPE` and deduplicate by `AdapterLuid` when aggregating WDDM `NON_LOCAL` video memory usage, preventing virtual display drivers from double-counting pinned host RAM and halving the usable shared GPU memory aperture ([#956](https://github.com/magnitudedev/magnitude/issues/956)).
+
+- [#917](https://github.com/magnitudedev/magnitude/pull/917) [`874c5ec`](https://github.com/magnitudedev/magnitude/commit/874c5ec5b65a09381038e9b9920c487635307921) Thanks [@rgoza1996](https://github.com/rgoza1996)! - Share viewable image media types across protocol, web, and agent, filter ineligible images before request budgeting, and validate image header bytes before forwarding `image_url` payloads ([#917](https://github.com/magnitudedev/magnitude/issues/917)).
+
+- [#755](https://github.com/magnitudedev/magnitude/pull/755) [`0ece4b0`](https://github.com/magnitudedev/magnitude/commit/0ece4b06ffde6a8c1b3a214adf2e427fc0aa0f3f) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Keep a draft verification row the CPU site serves bit-identical to the row alone: its experts are summed in tier record order and the K split is fixed by the layer and the pool, whatever experts the other rows name.
+
+- [#946](https://github.com/magnitudedev/magnitude/pull/946) [`771973e`](https://github.com/magnitudedev/magnitude/commit/771973eb256763716fa258dcbcd8794325163d4a) Thanks [@dante01yoon](https://github.com/dante01yoon)! - Save edits to a file opened through a symbolic link, such as a `CLAUDE.md` linked to `AGENTS.md`, instead of saying Magnitude doesn't have permission.
+
+- [#916](https://github.com/magnitudedev/magnitude/pull/916) [`5a2496c`](https://github.com/magnitudedev/magnitude/commit/5a2496cd66b823819b4d6209848dfdc28fd149f4) Thanks [@rgoza1996](https://github.com/rgoza1996)! - Enforce path containment for session and blob identifiers across the protocol boundary, session store, and blob helpers ([#916](https://github.com/magnitudedev/magnitude/issues/916)).
+
+- [#756](https://github.com/magnitudedev/magnitude/pull/756) [`8399fa0`](https://github.com/magnitudedev/magnitude/commit/8399fa098a46d7f484ff13c181bd757cb063e4be) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Refuse a static search, walk or validation of a native declaration whose `where` reads a device property as `Unbound`, instead of trying every static assignment: the tuning pin test and coverage search statics on the backend floor.
+
+- [`c15ae37`](https://github.com/magnitudedev/magnitude/commit/c15ae3789fec0281b1db92b5ad5ba7eff3b6e0ac) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Remove `Passes::PrivateToLocal` from the shipped `InlineCalls::InlineAndOptimize` Vulkan SPIR-V pipeline so file-scope `Private` register-file arrays in `gemm.glsl` stay `Private` instead of turning into dynamically-indexed `Function`-scope arrays on Mesa RADV/ANV.
+
+- [#928](https://github.com/magnitudedev/magnitude/pull/928) [`a000959`](https://github.com/magnitudedev/magnitude/commit/a000959dd48b57580f1fdcbcb87c1db819d4229a) Thanks [@RickyYii](https://github.com/RickyYii)! - Open single-file GGUFs merged with llama.cpp's `llama-gguf-split --merge` instead of refusing them with "inconsistent GGUF split metadata".
+
+- [#932](https://github.com/magnitudedev/magnitude/pull/932) [`0bd71a8`](https://github.com/magnitudedev/magnitude/commit/0bd71a877d1391602105154bded271a25c5952c8) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Linux no longer reports I/O pressure and iowait while the engine's `io_uring` read thread sits idle
+
+- [#911](https://github.com/magnitudedev/magnitude/pull/911) [`ec1398f`](https://github.com/magnitudedev/magnitude/commit/ec1398f0b8919494a97186bc7ba5a1a6a04ab116) Thanks [@devesh1011](https://github.com/devesh1011)! - Keep a command's output when it exits before Magnitude reads it, so file searches no longer come back empty on a busy machine. On Windows, cleaning up after a command that has already failed no longer ends an unrelated program that was given the same process ID.
+
+- [#761](https://github.com/magnitudedev/magnitude/pull/761) [`843eb06`](https://github.com/magnitudedev/magnitude/commit/843eb06389427da4b73a4bc7f8aeb8ec7ec54e3e) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Keep a model from spelling out a tool-call or thinking marker with ordinary tokens where the response format requires the marker, which broke tool calls and left format tags in the text.
+
+- [#913](https://github.com/magnitudedev/magnitude/pull/913) [`c49a796`](https://github.com/magnitudedev/magnitude/commit/c49a796442796911272cb864806edc4ad4faa648) Thanks [@devesh1011](https://github.com/devesh1011)! - Fix file search in chat hanging in folders with many subfolders you can't open
+
+- [#921](https://github.com/magnitudedev/magnitude/pull/921) [`4c2e429`](https://github.com/magnitudedev/magnitude/commit/4c2e42907382ec0fc77941866822e70275cefddf) Thanks [@RickyYii](https://github.com/RickyYii)! - Fix the agent skipping the middle of long files: when a read was cut to fit the context, it was told to continue after lines it had never been shown
+
+- [#949](https://github.com/magnitudedev/magnitude/pull/949) [`12c04c9`](https://github.com/magnitudedev/magnitude/commit/12c04c944342ba3145e4b4c2fdd3f369da85ed10) Thanks [@NenadSteric](https://github.com/NenadSteric)! - Read only each device's share of contiguous packed expert weights when loading a sharded GGUF model.
+
+- [#922](https://github.com/magnitudedev/magnitude/pull/922) [`5b006b9`](https://github.com/magnitudedev/magnitude/commit/5b006b9f484e528d25fed988fa3be824cdb4ebaf) Thanks [@RickyYii](https://github.com/RickyYii)! - Keep a chat usable after a reply runs out of tokens inside a tool call, instead of failing every later request with "arguments must be a JSON object".
+
+- [#942](https://github.com/magnitudedev/magnitude/pull/942) [`f504035`](https://github.com/magnitudedev/magnitude/commit/f50403519d01f85d009cb744ed964b81679f082a) Thanks [@kuldeeprajput-dev](https://github.com/kuldeeprajput-dev)! - Show Explore download errors as soon as a request fails so the download can be retried immediately.
+
+- [#940](https://github.com/magnitudedev/magnitude/pull/940) [`61c8be1`](https://github.com/magnitudedev/magnitude/commit/61c8be1548f90a62d4ad45e30057f8bb599e44bf) Thanks [@kuldeeprajput-dev](https://github.com/kuldeeprajput-dev)! - Keep models in the list and show an error when deleting, hiding, or showing them fails.
+
+- [#944](https://github.com/magnitudedev/magnitude/pull/944) [`deba14f`](https://github.com/magnitudedev/magnitude/commit/deba14f53b0bf496071d8af61e8d3b0cffc50e16) Thanks [@kuldeeprajput-dev](https://github.com/kuldeeprajput-dev)! - Restore the previous default provider when disconnecting Pi or Hermes if no default model was set.
+
+- [#934](https://github.com/magnitudedev/magnitude/pull/934) [`9119694`](https://github.com/magnitudedev/magnitude/commit/9119694587debcf5802e3ced82a90501314132ae) Thanks [@kuldeeprajput-dev](https://github.com/kuldeeprajput-dev)! - Wait for the current memory-fit assessment after changing a model's drafter.
+
+- [#926](https://github.com/magnitudedev/magnitude/pull/926) [`22605e6`](https://github.com/magnitudedev/magnitude/commit/22605e638daa70912290c066350a26dc27bfae0d) Thanks [@RickyYii](https://github.com/RickyYii)! - Installed agents are found again when your shell exports bash functions, instead of showing as "Not installed".
+
+- [#924](https://github.com/magnitudedev/magnitude/pull/924) [`6fdeea1`](https://github.com/magnitudedev/magnitude/commit/6fdeea124f1822d3198dbc952ee0ef03ba1a3cff) Thanks [@RickyYii](https://github.com/RickyYii)! - Connecting or disconnecting Hermes and Oh My Pi leaves numbers in your YAML configuration as you wrote them, instead of rounding long IDs such as Discord channels.
+
+## 0.3.55
+
+### Patch Changes
+
+- [#842](https://github.com/magnitudedev/magnitude/pull/842) [`91b5f68`](https://github.com/magnitudedev/magnitude/commit/91b5f68b1595003e3aacad8a18eba72cbe13119d) Thanks [@prajyotdev530](https://github.com/prajyotdev530)! - Restore a custom Claude Code `ANTHROPIC_BASE_URL` on disconnect instead of removing it.
+
+- [#843](https://github.com/magnitudedev/magnitude/pull/843) [`443f25b`](https://github.com/magnitudedev/magnitude/commit/443f25b1e4022a700f51973f4103453556add212) Thanks [@prajyotdev530](https://github.com/prajyotdev530)! - Restore a user's own Cline OpenAI-compatible provider on disconnect instead of deleting it and its API key.
+
+- [`0e6ca7a`](https://github.com/magnitudedev/magnitude/commit/0e6ca7ae213a86ac61c755535f28069c105efd2e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Eliminate the 27-second measurement bundle-decode stall on startup and show a live hardware benchmark and ranking overlay in Explore.
+
+- [`0e6ca7a`](https://github.com/magnitudedev/magnitude/commit/0e6ca7ae213a86ac61c755535f28069c105efd2e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Prioritize local models ahead of catalog ladders, persist assessment caches across restarts, and scope servable model invalidation for faster Chat startup.
+
+- [`4956d61`](https://github.com/magnitudedev/magnitude/commit/4956d61abe4b8dd4a0b3e37ff1333a386815a7f9) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Eliminate Vulkan `inline_calls` SPIR-V compilation blowup on Mesa ANV, RADV, and Adreno (cutting `vision_linear` and `dense_expand_gemm` word counts by ~78–80%), bound concurrent Vulkan shader-compile workers to prevent multi-GB compiler RAM spikes, and reconcile `UserStop` drain timeouts so slow GPU steps stop cleanly without triggering `SIGKILL` ([#724](https://github.com/magnitudedev/magnitude/issues/724)).
+
+- [#839](https://github.com/magnitudedev/magnitude/pull/839) [`b53117a`](https://github.com/magnitudedev/magnitude/commit/b53117a542b20fa95d362c5aa6ddbf349ba1ff5e) Thanks [@devesh1011](https://github.com/devesh1011)! - Stop a Linux server that cannot be converted to the CLI-only install from retrying forever and filling the disk ([#777](https://github.com/magnitudedev/magnitude/issues/777))
+
+- [`6347d7d`](https://github.com/magnitudedev/magnitude/commit/6347d7dd3bd620997b56369a69377852313c65ef) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix tool-grammar binding failures on large or deeply nested tool schemas (such as Muse-Glimmer-1.5 hitting the 2000-item Earley row limit) with loop-factored right-oriented Lark rendering and Repeat tail sharing ([#897](https://github.com/magnitudedev/magnitude/issues/897)).
+
+- [`dc2541b`](https://github.com/magnitudedev/magnitude/commit/dc2541b4fcf7b2c167f7e6534760e282610e64a4) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Emit periodic protocol-level SSE keepalive frames every 30s during long prefills across OpenAI Chat Completions, Anthropic Messages, and OpenAI Responses endpoints so streaming clients do not drop idle connections before first token ([#898](https://github.com/magnitudedev/magnitude/issues/898), [#742](https://github.com/magnitudedev/magnitude/issues/742)).
+
+- [`258f53c`](https://github.com/magnitudedev/magnitude/commit/258f53ca0ccf6aaed8075e71166f0d7ac7a79cee) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix duplicate and leaking Linux tray icons on COSMIC and other StatusNotifierWatcher Wayland desktops by waiting for the Linux tray host check before creating the initial tray icon ([#899](https://github.com/magnitudedev/magnitude/issues/899)).
+
+- [`0fa55b9`](https://github.com/magnitudedev/magnitude/commit/0fa55b9a73bb54e052baf3d169601e7562e12085) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Support NVML-free unified-memory CUDA devices such as NVIDIA Jetson Orin by handling missing NVML gracefully, accounting for unified-memory graph costs without full-system OOM, and probing HOST_NUMA allocation granularity ([#900](https://github.com/magnitudedev/magnitude/issues/900)).
+
+- [`60aa474`](https://github.com/magnitudedev/magnitude/commit/60aa474f060e0366ff6c992a254bc952d18b6559) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Reduce Windows WDDM Vulkan `VkDeviceMemory` BDA object count on unified APUs and discrete GPUs, apply the WDDM shared-heap reserve to unified multi-heap APUs, and mark the device lost and invalidate the Vulkan instance on `VK_ERROR_DEVICE_LOST` during shader formation and allocation ([#901](https://github.com/magnitudedev/magnitude/issues/901)).
+
+- [`a990fda`](https://github.com/magnitudedev/magnitude/commit/a990fda6c44ad41d3d259b7fac2a0c47cc1da7cc) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix asymmetric multi-GPU CUDA OOMs with speculative drafters by tie-breaking equal-score Rank-0 and shared-owner placements by minimum spare VRAM, preserving discrete CUDA safety reserves during Stage-2 rebalancing, sharing Rank-0's history pool between drafter and target, honoring device allocation granularity in sharded state planning, and counting drafter KV in static multi-GPU fit ([#903](https://github.com/magnitudedev/magnitude/issues/903)).
+
+- [`53686ee`](https://github.com/magnitudedev/magnitude/commit/53686eec3b9a7e4fe2806c89706b1c7140ff00aa) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Report memory shortages on unified-host carve-out integrated GPUs (such as Windows Intel Arc, AMD APUs, and Adreno) as host RAM rather than discrete GPU VRAM ([#904](https://github.com/magnitudedev/magnitude/issues/904)).
+
+- [#910](https://github.com/magnitudedev/magnitude/pull/910) [`68dfd95`](https://github.com/magnitudedev/magnitude/commit/68dfd9546240c9db3e7433262a44cae68167fe87) Thanks [@devesh1011](https://github.com/devesh1011)! - Let the chat agent read PDF, Word, PowerPoint, Excel and image attachments again
+
+- [#848](https://github.com/magnitudedev/magnitude/pull/848) [`e33d8dc`](https://github.com/magnitudedev/magnitude/commit/e33d8dc43688cefbaf885db9d1cd79163c93b66e) Thanks [@devesh1011](https://github.com/devesh1011)! - Say why an app update check or download failed and what to do about it, and stop retrying a desktop update download whose TLS certificate is not trusted.
+
+## 0.3.54
+
+### Patch Changes
+
+- [#880](https://github.com/magnitudedev/magnitude/pull/880) [`d53afac`](https://github.com/magnitudedev/magnitude/commit/d53afacc4f5524b947470070d9aef066bb648d96) Thanks [@hexwander](https://github.com/hexwander)! - Detect managed Pi installations in Connections when Pi is missing from PATH.
+
+- [#845](https://github.com/magnitudedev/magnitude/pull/845) [`925eff1`](https://github.com/magnitudedev/magnitude/commit/925eff1aacc8fccba6ba483bba42bdb707b74b58) Thanks [@devesh1011](https://github.com/devesh1011)! - Keep ignored files and hidden folders out of the agent's glob and grep results when the pattern is a wildcard such as `**/*` ([#844](https://github.com/magnitudedev/magnitude/issues/844))
+
+- [`9cba165`](https://github.com/magnitudedev/magnitude/commit/9cba1652cd8ab25dd9922fbf3600fb8710663d8e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - - Resolve shared-shard Hugging Face repositories (such as `magnitudedev/Qwen4-35B-A3B-Magnitude`) in Explore search and direct URL paste, keep `qwen4` search focused on Qwen4 instead of `4B` models, keep fitting catalog models visible in search when disk space is low, and surface disk-space shortfall notes below Magnitude Picks.
+
+  - Fix Windows AMD RDNA1 Vulkan `sampling distribution is nonfinite` errors on short prefills (`M=2..16`) and concurrent requests by replacing `routed_output`'s in-launch arrival join with the vectorized combine dispatch ([#716](https://github.com/magnitudedev/magnitude/issues/716), [#863](https://github.com/magnitudedev/magnitude/issues/863), [#864](https://github.com/magnitudedev/magnitude/issues/864)).
+  - Add Linux AMD APU DRM sysfs VRAM/GTT pool accounting and Linux 7.x `GPUReclaim` clean-cache credit to prevent memory refusals and `amdgpu_vm_validate` crashes ([#893](https://github.com/magnitudedev/magnitude/issues/893), [#865](https://github.com/magnitudedev/magnitude/issues/865)).
+  - Load Windows system GPU libraries (`vulkan-1.dll`, `nvcuda.dll`, `nvml.dll`) strictly from `System32` and harden default DLL search directories to prevent `0xC0000005` crashes from foreign DLLs on `PATH` ([#862](https://github.com/magnitudedev/magnitude/issues/862)).
+  - Rebalance multi-GPU VRAM headroom, asymmetric Rank-0 promotion, and host-tier reclaim across heterogeneous and asymmetric multi-GPU setups ([#854](https://github.com/magnitudedev/magnitude/issues/854), [#868](https://github.com/magnitudedev/magnitude/issues/868), [#877](https://github.com/magnitudedev/magnitude/issues/877)).
+  - Bound tool-schema grammar scratch memory and JSON-schema intersection budgets to prevent runaway auxiliary-process OOM on tool-enabled requests ([#892](https://github.com/magnitudedev/magnitude/issues/892)).
+
+- [#884](https://github.com/magnitudedev/magnitude/pull/884) [`5048a38`](https://github.com/magnitudedev/magnitude/commit/5048a3875414ae62fc23342bc6fa923921dd1bcd) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Tune the prefill kernels of the launch size a model actually loads with, so an expert-streaming model no longer runs them on defaults after every start.
+
+## 0.3.53
+
+### Patch Changes
+
+- [`bb235d6`](https://github.com/magnitudedev/magnitude/commit/bb235d64f6709a332357ca4de3eadcca326de041) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Make `maxToolCallsPerTurn` configurable (default 100, presets up to 1,000, custom `config.json` values, or Unlimited) in **Settings → Chat**, display the actual pause limit in the chat notice, and send a desktop notification when an agent turn pauses at the tool-call limit ([#886](https://github.com/magnitudedev/magnitude/issues/886)).
+
+- [`aed8a7c`](https://github.com/magnitudedev/magnitude/commit/aed8a7c847f7585d64ba8055fd0043f6def13db0) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Update `qwen4-35b-a3b` in the release model catalog to ship the Magnitude Elastic (`EQ1`–`EQ4`) quantization-aware distilled quants and `EQ4` DFlash2 speculative drafter from `magnitudedev/Qwen4-35B-A3B-Magnitude` alongside `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q8_K_XL` (`gguf:q8`):
+
+  - Replace `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` (`IQ2_S`, `IQ3_XXS`), `magnitudedev/Qwen4-35B-A3B-GGUF` (`NVFP4`), and Unsloth `UD-Q6_K_XL` (`gguf:q6`) with `gguf:eq1` (`EQ1`), `gguf:eq2` (`EQ2`), `gguf:eq3` (`EQ3`), and `gguf:eq4` (`EQ4`), sharing `ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf` and `mmproj-BF16.gguf`.
+  - Switch `qwen4-35b-a3b` DFlash2 speculative decoding draft to `magnitudedev/Qwen4-35B-A3B-Magnitude` / `Qwen4-35B-A3B-DFlash2-EQ4.gguf`.
+  - Refresh `inference/catalog/models.lock.json` to pin `magnitudedev/Qwen4-35B-A3B-Magnitude` (`b4cfb3cf22711821c17ac72e336adafa63b1277a`) and remove the unreferenced Qwen4 repositories.
+
+- [`95a5e69`](https://github.com/magnitudedev/magnitude/commit/95a5e69f4b42f09d401dad77d72958ff1fd00cfa) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Scale the native Jinja chat-template execution step budget with conversation input size (up to a 100M-step safety ceiling) and streamline loop execution so long agent tool-call transcripts (200–600+ tool calls on templates like Muse Glimmer 1.5, DeepSeek V3.2, Inkling 2, and Gemma 4) render cleanly and rapidly without hitting the flat 2,000,000-step limit ([#873](https://github.com/magnitudedev/magnitude/issues/873), [#878](https://github.com/magnitudedev/magnitude/issues/878)).
+
+- [`d0a94b2`](https://github.com/magnitudedev/magnitude/commit/d0a94b25f95e6a4df085b07adf89b0e49097f816) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Claim optional component (`head` / `vision`) weights using their full `ClaimDemand` (`device` + `shared`) instead of flattening `device + shared` into a device-only claim, preventing a `Committed(Component)` `Claim::into_cache` panic on discrete GPUs for drafters with streamed embedding tables such as NVIDIA Nemotron-3.5-Lightning DFlash NVFP4 ([#879](https://github.com/magnitudedev/magnitude/issues/879)).
+
+- [`654be6f`](https://github.com/magnitudedev/magnitude/commit/654be6f64a639b2dfbb5e2112fe4ef58ee220a40) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Propagate `manifest.memory_limits` through `Devices::discover_with_limits` across native/sharded load & search paths, `ShardedMeshExecutor::cached_catalog()`, and `prepared_key`; keep publishing mandatory canonical records (`Duration::ZERO` optional cutoff) when sharded tuning optional budget is exhausted so later ranks never stop `Unprepared` ([#883](https://github.com/magnitudedev/magnitude/issues/883)); and remove the redundant `sharded_mesh_unsupported_output_form` wrapper alias.
+
+- [`035d4ba`](https://github.com/magnitudedev/magnitude/commit/035d4bacf8631b743040418c43bba2a1367d853f) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Evict oldest images by estimated prepared pixel tensor bytes in `droppedImageIds` (with header dimension parsing across PNG, JPEG, WebP, GIF, and BMP) so long chats with full-size screenshots stay below the engine's 512 MiB `MAX_PREPARED_BYTES` limit ([#885](https://github.com/magnitudedev/magnitude/issues/885)).
+
+- [`dcc833e`](https://github.com/magnitudedev/magnitude/commit/dcc833e938610eb7403deb66cd90947f616c5dc6) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Size streamed MoE bank convert rounds (`round_records`) on `GraphCost::Chunked` backends via the closed-form memory cost minimizer `ceil(sqrt(2 * L * chunk * widest / ((1 + is_unified) * record_bytes)))` independently of `decode_rows`, eliminating >1 GiB of Vulkan Plain chunked recorded-graph overhead on small-expert MoEs without inflating `W_min` on wide-expert MoEs, and clamp all backends to `widest.div_ceil(u8::MAX)` so `BankPart::RoundList` u8 indexing never overflows.
+
+- [`3fb0049`](https://github.com/magnitudedev/magnitude/commit/3fb00491f6ce588baba58b8426fe15a4bc12de40) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Hugging Face candidate projector/drafter/context threading and drafter/fit UX across ACN, CLI, and Desktop:
+
+  - Thread resolved vision projectors, active/preselected drafters, and selected context windows into native candidate targets for both `listDrafterCandidates` and `listContextRungs` (and `NotInstalled` added models) so Explore and CLI previews match post-install assessment.
+  - Propagate `withheldReason: "DoesNotFit"` on drafter candidates through ACN, block blind selection of unfitting drafters with a clear warning in Desktop/client-common, show honest `"Doesn't fit · <method>"` verdicts in CLI drafter listings, and explain withheld compatible drafters on `magnitude models drafter <id> auto`.
+  - Surface `tightFitContextTokens` hints in `modelVersionNotRunnableMessage`, show drafter withheld/pending status honestly in Desktop Your Models and Explore cards (fixing false `attached: true` fallback), and offer inline recovery actions (`Use <context>` / `Turn off drafter`) when a model does not fit.
+
+- [`a455998`](https://github.com/magnitudedev/magnitude/commit/a455998484b179b787a3bdeb689606d789672455) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Use the target KV codec (`AffineK8V4`) for causal MTP drafter attention across state layout, program planning, and assessment; retain the streamed embedding fallback for chained MTP; cap `max_drafting_slots` on streamed banks for all drafting methods; and reject infeasible mandatory bank floors directly in `settle_bank` / `settle_bank_at` before `budget.room` can saturate to zero.
+
+- [`f1b5712`](https://github.com/magnitudedev/magnitude/commit/f1b5712fd9d9dbaa7c19fef11adeb91d79bf792e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Pre-import drafter head weights during Phase B1b before elastic bank growth, compute `device_overhead_bytes()` directly from per-phase `PhasePeaks` without disjoint head+vision double-charge underflow, and return a clean `DoesNotFit` shortfall from `fit_bank_slots_at_paths` when priced path records exceed `ceiling_slots`.
+
+- [`6dafce8`](https://github.com/magnitudedev/magnitude/commit/6dafce85500bec5912476a90ddebd0583cc92888) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix spurious residency Replacement reloads and failed load worker cleanup:
+
+  - Exclude resolved `context_length` from `stable_auto_key` when `context_choice` is `ContextChoice::Auto` so Auto context refinements reuse the ready instance instead of triggering a spurious `Replacement` reload.
+  - Prove failed load workers retired via `EngineWorker::retire_failed` before sampling live memory or retrying after mid-load `InsufficientMemory`.
+  - Apply `hidden_serving_target` consistently when assessments are unavailable or `Unassessed` so user-pinned `ContextChoice::Fixed` is honored uniformly.
+
+- [`9e0a666`](https://github.com/magnitudedev/magnitude/commit/9e0a666e4f874cbb6b27de135458a1abe709f6a8) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Keep speculative drafters active under runtime memory pressure on elastic MoE models across 12–32 GB VRAM by shrinking elastic `CacheKind::Bank` slots above `floor`, stepping down optional multi-place prefill classes, and using transient `ParkReason::Prefill` before considering `ParkReason::RuntimeYield`, and prevent one-way permanent idle restore lockout when the expert bank grows into a pressure-yielded drafter's freed VRAM (`Whole` or `Partial`).
+
+- [`11db82b`](https://github.com/magnitudedev/magnitude/commit/11db82b1a03957ea24603ea4c036beec71405c6a) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix service drafter discovery, ranking, fixed-context fit messaging, and dense fallback recovery:
+
+  - Guard `record_local_fit_failed` on `reach == Reach::Local` so transient `Reach::Hub` enrichment errors never contaminate local drafter fit state.
+  - Remove the catalog/exact-catalog early return in drafter listing so local sibling drafters and explicit `other` drafter paths work uniformly for catalog models.
+  - Tiebreak cached drafters in `in_choice_order` by `size_bytes` so smaller cached drafters (e.g. `EQ4`) rank ahead of larger ones (`BF16`).
+  - Compute `tight_fit` context suggestions below `ContextChoice::Fixed` and clarify fixed-context `DoesNotFit` shortfall messages.
+  - Keep mid-load `InsufficientMemory` recovery monotonically anchored on `ladder_root` with `preview_streamed_only(...).ok()` for dense models and prevent measured auto-drafter refreshes from re-attaching a drafter already shed by live preview.
+
+- [`5fae8bf`](https://github.com/magnitudedev/magnitude/commit/5fae8bfd9dd7ce20a6516ed88f0bd5b2fbcc4bdb) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Consume optional stray leading reasoning-closing tags (such as `</think>`, `[/THINK]`, `<ctrl2>`, `</mm:think>`, `<channel|>`, or template-specific end-of-thought tags) when `enable_thinking` is disabled across the native PEG parsers (`chat-auto-parser-generator`, `qwen3-coder`, `ergo`, `ministral3`, `lfm2`, `minicpm5`, `deepseek`, `gemma4`, `minimax-m3`, `kimi-k2`) so stray closing tags no longer leak into `content` or break tool/JSON-schema parsing, while preserving streaming monotonicity, leading whitespace on normal replies, mid-content literal mentions, and `enable_thinking: true` behavior.
+
+- [`db9188f`](https://github.com/magnitudedev/magnitude/commit/db9188f588eefe0d03c1c7961f5d50a8878bc3be) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix three real executor regressions and align five stale post-overhaul test fixtures across streamed MoE, expert residency, assessment, and dense kernels:
+  - Eliminate duplicate `Publish` timeline emission on CUDA `direct_tier` `GeneralRouted` unified decode (`operators/routed/graph.rs`).
+  - Preserve the completed group's actual last step sequence (rather than `Step::MAX`) in `Begun::after` (`experts/watcher/steps.rs`) so `is_future_read` protection and `refill_cache` invalidation remain intact across step retirement, and preserve `Ahead::Interest` target steps on `HostOverflow` restores (`experts/watcher/prefetch.rs`).
+  - Update stale post-overhaul fixtures and assertions in `native_target_graph` (`sinkhorn_graph_tests`), `experts::watcher::tests::front`, `assessment::executor_costs`, and `magnitude-kernels --test dense_general`.
+
+## 0.3.52
+
+### Patch Changes
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Support quantized Elastic `DFlash2` drafters, zero-VRAM progressive coarse draft readout, accelerated Elastic Trellis kernels across CUDA/Metal/Vulkan/CPU, Elastic quant UI/recommendation labels, and automatic local discovery of sibling-directory shared shards (`ngram/`) and parent-root vision projectors (`mmproj`).
+
+- [`981173d`](https://github.com/magnitudedev/magnitude/commit/981173dcd2a89fc7d6c4723b0640b2632fb02bd1) Thanks [@anerli](https://github.com/anerli)! - Add native Magnitude Elastic (`EQ1`–`EQ6`, `EQ8`) quantization and fused `RHT256` input-basis rotation across CUDA, Metal, Vulkan, and CPU.
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Unify Linux Automatic host-tier 8 GiB OS memory reserve, swap-enabled `oom_floor`, and PSI memory-pressure retreat without double-counting `--ram-reserve` ([#822](https://github.com/magnitudedev/magnitude/issues/822)).
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Flush Metal command buffers after `Fill(L)`, harden `Placer::Bank` compact leases, and fix `served_windows` diagnostics on Apple Silicon ([#807](https://github.com/magnitudedev/magnitude/issues/807), [#847](https://github.com/magnitudedev/magnitude/issues/847)).
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Prevent PLD switch-cost poisoning and draft-cost inflation, isolate CPU tuning/serving from background assessments, and fix CPU `GatedDeltaNet` native-graph planning for Qwen3.5/3.6 MoE models.
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Add Vulkan `denorm_preserve_32` and `wide_accumulators` driver probes, eliminate Adreno dynamic `vec4`/`ldexp` hazards, add Intel ANV watchdog/k2 staging, and shrink AMD RADV/ANV/Adreno routed projection SPIR-V modules by 50x to eliminate multi-minute cold shader compile stalls ([#757](https://github.com/magnitudedev/magnitude/issues/757), [#749](https://github.com/magnitudedev/magnitude/issues/749), [#717](https://github.com/magnitudedev/magnitude/issues/717), [#688](https://github.com/magnitudedev/magnitude/issues/688), [#693](https://github.com/magnitudedev/magnitude/issues/693), [#724](https://github.com/magnitudedev/magnitude/issues/724), [#356](https://github.com/magnitudedev/magnitude/issues/356)).
+
+- [`68d9490`](https://github.com/magnitudedev/magnitude/commit/68d94909c392a203aaa59143a6975faf61985d66) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows 11 `?:\pagefile.sys` memory parsing, partition WDDM multi-rank shared host aperture across GPUs, and preserve custom GPU selection in Settings ([#568](https://github.com/magnitudedev/magnitude/issues/568), [#714](https://github.com/magnitudedev/magnitude/issues/714), [#854](https://github.com/magnitudedev/magnitude/issues/854)).
+
 ## 0.3.51
 
 ### Patch Changes

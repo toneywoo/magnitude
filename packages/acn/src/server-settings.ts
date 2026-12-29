@@ -1,15 +1,23 @@
 import { FileSystem } from "@effect/platform"
 import { Context, Effect, Layer, Option, Ref } from "effect"
 import { IcnClient } from "@magnitudedev/icn"
+import type { AgentPromptSettings } from "@magnitudedev/agent"
 import { isIP } from "node:net"
 import { homedir, networkInterfaces } from "node:os"
 import { dirname, isAbsolute, join, normalize, parse, resolve } from "node:path"
 import {
   Configuration,
+  DEFAULT_CHAT_FONT_SIZE,
+  DEFAULT_MAX_TOOL_CALLS_PER_TURN,
   DirectoryPathSchema,
   emptySessionConfig,
   type AgentMode,
+  type ChatFontSize,
+  type ChatFontSizeSettings,
+  type ChatInstructionsSettings,
   Files,
+  type MaxToolCallsPerTurn,
+  type MaxToolCallsPerTurnSettings,
   Models,
   ServerSettingsFailed,
   type DirectoryListing,
@@ -37,6 +45,7 @@ import {
   generateApiKey,
   makeConfigStorage,
   makeGlobalStorage,
+  normalizeChatPrompt,
   normalizeMemoryLimitsConfig,
   readStructuredFile,
   canWriteModelStore,
@@ -80,6 +89,12 @@ export interface ServerSettingsApi {
   readonly machine: Effect.Effect<ServerMachine>
   readonly defaultChatMode: Effect.Effect<AgentMode, ServerSettingsFailed>
   readonly setDefaultChatMode: (mode: AgentMode) => Effect.Effect<void, ServerSettingsFailed>
+  readonly maxToolCallsPerTurn: Effect.Effect<MaxToolCallsPerTurnSettings, ServerSettingsFailed>
+  readonly setMaxToolCallsPerTurn: (maxToolCallsPerTurn: MaxToolCallsPerTurn) => Effect.Effect<MaxToolCallsPerTurnSettings, ServerSettingsFailed>
+  readonly chatInstructions: Effect.Effect<ChatInstructionsSettings, ServerSettingsFailed>
+  readonly setChatInstructions: (instructions: Option.Option<string>) => Effect.Effect<ChatInstructionsSettings, ServerSettingsFailed>
+  readonly chatFontSize: Effect.Effect<ChatFontSizeSettings, ServerSettingsFailed>
+  readonly setChatFontSize: (chatFontSize: ChatFontSize) => Effect.Effect<ChatFontSizeSettings, ServerSettingsFailed>
   readonly onboarding: Effect.Effect<OnboardingSettings, ServerSettingsFailed>
   readonly completeOnboarding: Effect.Effect<void, ServerSettingsFailed>
   readonly recentMentions: Effect.Effect<ReadonlyArray<string>, ServerSettingsFailed>
@@ -114,6 +129,52 @@ export const servedAddresses = (active: NetworkAccess, interfaces: ReadonlyArray
   !active.enabled ? []
     : active.bind === ALL_INTERFACES_BIND ? interfaces.map(entry => entry.address)
     : isLoopbackAddress(active.bind) ? [] : [active.bind]
+
+/** Reads `chatFontSize` from `config.json`, returning `DEFAULT_CHAT_FONT_SIZE` when absent. */
+export const readChatFontSize = (configFile: string) =>
+  readStructuredFile(configFile, MagnitudeConfigSchema.pick("chatFontSize")).pipe(
+    Effect.flatMap((result): Effect.Effect<ChatFontSize, unknown> =>
+      result._tag === "Invalid"
+        ? Effect.fail(result.error)
+        : Effect.succeed(
+            result._tag === "Present"
+              ? Option.getOrElse(result.value.chatFontSize, () => DEFAULT_CHAT_FONT_SIZE)
+              : DEFAULT_CHAT_FONT_SIZE,
+          ),
+    ),
+  )
+
+/** Reads `maxToolCallsPerTurn` from `config.json`, returning `DEFAULT_MAX_TOOL_CALLS_PER_TURN` when absent. */
+export const readMaxToolCallsPerTurn = (configFile: string) =>
+  readStructuredFile(configFile, MagnitudeConfigSchema.pick("maxToolCallsPerTurn")).pipe(
+    Effect.map((result): MaxToolCallsPerTurn =>
+      result._tag === "Present"
+        ? Option.getOrElse(result.value.maxToolCallsPerTurn, () => DEFAULT_MAX_TOOL_CALLS_PER_TURN)
+        : DEFAULT_MAX_TOOL_CALLS_PER_TURN,
+    ),
+  )
+
+/**
+ * Reads `chatSystemPrompt` and `chatInstructions` from `config.json` independently so an invalid
+ * value in one field never masks the other, normalizing whitespace-only strings to `Option.none()`.
+ */
+export const readAgentPromptSettings = (configFile: string) =>
+  Effect.all({
+    systemPrompt: readStructuredFile(configFile, MagnitudeConfigSchema.pick("chatSystemPrompt")).pipe(
+      Effect.map((result) =>
+        result._tag === "Present"
+          ? Option.flatMap(result.value.chatSystemPrompt, normalizeChatPrompt)
+          : Option.none<string>(),
+      ),
+    ),
+    instructions: readStructuredFile(configFile, MagnitudeConfigSchema.pick("chatInstructions")).pipe(
+      Effect.map((result) =>
+        result._tag === "Present"
+          ? Option.flatMap(result.value.chatInstructions, normalizeChatPrompt)
+          : Option.none<string>(),
+      ),
+    ),
+  }).pipe(Effect.map((settings): AgentPromptSettings => settings))
 
 export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
@@ -523,6 +584,70 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
       Effect.mapError(() => new ServerSettingsFailed({ message: "Couldn’t save default permissions. Check access to config.json." })),
       Effect.zipRight(poke(Configuration.getDefaultChatMode._tag)),
     ),
+    maxToolCallsPerTurn: readMaxToolCallsPerTurn(storage.paths.configFile).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.map((maxToolCallsPerTurn): MaxToolCallsPerTurnSettings => ({ maxToolCallsPerTurn })),
+      Effect.mapError(() => new ServerSettingsFailed({
+        message: "The saved tool-call limit could not be read. Using 100 tool calls per turn.",
+      })),
+    ),
+    setMaxToolCallsPerTurn: (maxToolCallsPerTurn) => Effect.gen(function* () {
+      yield* writes.withPermits(1)(config.update((current) => ({
+        ...current,
+        maxToolCallsPerTurn: Option.some(maxToolCallsPerTurn),
+      }))).pipe(
+        Effect.mapError(() => new ServerSettingsFailed({
+          message: "The tool-call limit could not be saved. Check access to the Magnitude configuration and try again.",
+        })),
+      )
+      yield* poke(Configuration.getMaxToolCallsPerTurn._tag)
+      return { maxToolCallsPerTurn } satisfies MaxToolCallsPerTurnSettings
+    }),
+    chatInstructions: readAgentPromptSettings(storage.paths.configFile).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.map((prompt): ChatInstructionsSettings => ({
+        instructions: prompt.instructions,
+        hasSystemPromptOverride: Option.isSome(prompt.systemPrompt),
+      })),
+      Effect.mapError(() => new ServerSettingsFailed({
+        message: "The saved custom instructions could not be read.",
+      })),
+    ),
+    setChatInstructions: (instructions) => Effect.gen(function* () {
+      const normalized = normalizeChatPrompt(Option.getOrUndefined(instructions))
+      const updated = yield* writes.withPermits(1)(config.update((current) => ({
+        ...current,
+        chatInstructions: normalized,
+      }))).pipe(
+        Effect.mapError(() => new ServerSettingsFailed({
+          message: "Custom instructions could not be saved. Check access to the Magnitude configuration and try again.",
+        })),
+      )
+      yield* poke(Configuration.getChatInstructions._tag)
+      return {
+        instructions: normalized,
+        hasSystemPromptOverride: Option.isSome(Option.flatMap(updated.chatSystemPrompt, normalizeChatPrompt)),
+      } satisfies ChatInstructionsSettings
+    }),
+    chatFontSize: readChatFontSize(storage.paths.configFile).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.map((chatFontSize): ChatFontSizeSettings => ({ chatFontSize })),
+      Effect.mapError(() => new ServerSettingsFailed({
+        message: "The saved text size could not be read. Using Default text size.",
+      })),
+    ),
+    setChatFontSize: (chatFontSize) => Effect.gen(function* () {
+      yield* writes.withPermits(1)(config.update((current) => ({
+        ...current,
+        chatFontSize: Option.some(chatFontSize),
+      }))).pipe(
+        Effect.mapError(() => new ServerSettingsFailed({
+          message: "Text size could not be saved. Check access to the Magnitude configuration and try again.",
+        })),
+      )
+      yield* poke(Configuration.getChatFontSize._tag)
+      return { chatFontSize } satisfies ChatFontSizeSettings
+    }),
     onboarding: readOnboarding,
     completeOnboarding: writes.withPermits(1)(config.update(current => ({ ...current, onboarding: Option.some("Completed" as const) }))).pipe(
       Effect.mapError(() => new ServerSettingsFailed({ message: "Onboarding could not be saved. Check access to the Magnitude configuration and try again." })),
