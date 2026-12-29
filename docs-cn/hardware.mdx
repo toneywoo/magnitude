@@ -3,7 +3,7 @@ title: "硬件"
 description: "你的机器能运行什么、什么影响速度。"
 ---
 
-> 译自 [docs/hardware.mdx](../docs/hardware.mdx)｜基线 commit `7664be5`（2026-12-18 随上游 main 重译）｜2026-12-13 译｜[索引与约定](INDEX.md)
+> 译自 [docs/hardware.mdx](../docs/hardware.mdx)｜基线 commit `49f252d`（2026-12-30 随上游 main 重译）｜2026-12-13 译｜[索引与约定](INDEX.md)
 
 Magnitude 会探测你的机器并推荐在它上面跑得好的模型。从这些推荐开始，比按参数量挑模型更好。要看 Magnitude 探测到了什么，打开 **Settings → General → Your machine**，或运行 `magnitude hardware`。
 
@@ -60,4 +60,4 @@ magnitude hardware
 
 有多块 GPU 时，Magnitude 能把一个模型拆分到它们上面，并在单卡更快时让它留在一块 GPU 上。在 **Models** 里选择用哪些 GPU，或用 `magnitude devices list` 与 `magnitude devices set`。
 
-想给其他应用留出内存，在 **Models** 里或用 `magnitude memory set` 设置 RAM 或 VRAM 的上限与保留（例如 `magnitude memory set --vram-reserve 4G`）。用 `magnitude memory show` 与 `magnitude memory reset` 查看或清除它们。
+想给其他应用留出内存，在 **Models** 里或用 `magnitude memory set` 设置 RAM 或 VRAM 的上限与保留（例如 `magnitude memory set --vram-reserve 4G`，或加 `--device <device>` 为一块 GPU 覆盖全局 VRAM 默认值）。每设备限制**替换**该 GPU 的全局 VRAM 默认值，而不是与它叠加。用 `magnitude memory show` 查看生效的限制及其来源，用 `magnitude memory reset --device <device>` 清除一块 GPU 的覆盖、让它继承全局 VRAM 默认值，或用 `magnitude memory reset` 清除所有限制。

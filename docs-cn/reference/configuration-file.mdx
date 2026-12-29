@@ -3,7 +3,7 @@ title: "配置文件"
 description: "config.json 里的每个键。"
 ---
 
-> 译自 [docs/reference/configuration-file.mdx](../../docs/reference/configuration-file.mdx)｜基线 commit `5f36f24`（2026-12-24 随上游 main 重译）｜2026-12-13 译｜[索引与约定](../INDEX.md)
+> 译自 [docs/reference/configuration-file.mdx](../../docs/reference/configuration-file.mdx)｜基线 commit `49f252d`（2026-12-30 随上游 main 重译）｜2026-12-13 译｜[索引与约定](../INDEX.md)
 
 Magnitude 读取 `~/.magnitude/config.json`，Windows 上是 `%USERPROFILE%\.magnitude\config.json`。**Settings** 写的也是同一个文件。Magnitude 不认识的键会保留。
 
@@ -40,12 +40,14 @@ Magnitude 读取 `~/.magnitude/config.json`，Windows 上是 `%USERPROFILE%\.mag
 | `network.tls` | `{"certificate": "...", "key": "..."}`：证书（含证书链）与私钥的 PEM 文件路径。此后 `network.bind` 地址经 HTTPS 提供服务；回环仍是纯 HTTP。要求 `network.bind` 是一个非回环 IP 地址。见[网络访问](../api/network-access.mdx#https)。 | 下次启动 |
 | `inference.enginePort` | 钉住内部推理引擎的回环端口（`1`–`65535`）。省略时自动挑一个空闲端口。被 `MAGNITUDE_ENGINE_PORT` 覆盖。 | 下次启动 |
 | `devices` | 用于推理的 GPU：`{"mode": "automatic"}` 或 `{"mode": "custom", "deviceIds": [...]}`。由 **Models** 与 `magnitude devices set` 管理。 | 从 CLI/应用立即（手动编辑则下次启动） |
-| `memoryLimits` | 以字节计的 RAM/VRAM 上限与保留（`host`、`vram`，以及按物理设备 ID 的每 GPU `devices`）。省略表示自动。由 **Models** 与 `magnitude memory` 管理。 | 从 CLI/应用立即（手动编辑则下次启动） |
+| `memoryLimits` | 以字节计的 RAM/VRAM 上限与保留（`host`、全局独显默认 `vram`，以及按物理设备 ID 的每 GPU `devices`；每 GPU 条目替换该 GPU 的 `vram`）。省略表示自动。由 **Models** 与 `magnitude memory` 管理。 | 从 CLI/应用立即（手动编辑则下次启动） |
 | `modelIdleTimeoutMinutes` | 已加载的模型没有请求时保持加载的分钟数。`1` 到 `65535` 的整数，或 `null` 表示从不自动卸载。省略时为 `60`。也可在 **Settings → General → Unload idle models** 中配置。 | 在 Settings 中立即（手动编辑则下次启动） |
 | `contextLimits.softCapRatio` | 压缩前可使用模型上下文窗口的比例。默认 `0.9`。 | 下次模型加载 |
 | `contextLimits.softCapMaxTokens` | 上下文 token 的绝对上限，或 `null`。 | 下次模型加载 |
 | `providers` | 与本地模型一起暴露的 OpenAI 兼容端点。schema 运行 `magnitude docs custom-endpoints`。 | 立即 |
 | `models` | 模型文件夹、从 Hugging Face 添加的模型、被隐藏的模型与选定的草稿器。由 **Models**、**Settings → Storage** 与 `magnitude models` 管理；用它们来改，不要手改。 | 立即 |
+| `chatInstructions` | 追加到 Magnitude 系统提示词的额外指令，用于每条 **Chat** 消息（至多 65,536 字符）。为空或只有空白则省略该键。也可在 **Settings → Chat → Custom instructions** 配置。 | 下条消息 |
+| `chatSystemPrompt` | 替换 **Chat** 中 Magnitude 内置的基础系统提示词（至多 65,536 字符）。只能在 `config.json` 配置；若同时设了 `chatInstructions`，它仍会追加到这份提示词之后。 | 下条消息 |
 | `chatModelDefaults` | 每个模型的 **Chat** 默认值，来自 **Settings → Chat**。 | 下条消息 |
 | `pinnedVersion` | 更新停留的版本。由 `magnitude update pin` 与 `magnitude update install <version>` 设置；`magnitude update unpin` 移除它。 | 立即 |
 | `onboarding` | 首次运行设置完成后为 `Completed`。省略时重新显示设置。 | 下次应用启动 |

@@ -3,7 +3,7 @@ title: "CLI 参考"
 description: "从你的终端运行 Magnitude、管理模型并安装更新。"
 ---
 
-> 译自 [docs/reference.mdx](../docs/reference.mdx)｜基线 commit `7f57385b`（2026-12-15 随上游 main 重译）｜2026-12-13 译｜[索引与约定](INDEX.md)
+> 译自 [docs/reference.mdx](../docs/reference.mdx)｜基线 commit `49f252d`（2026-12-30 随上游 main 重译）｜2026-12-13 译｜[索引与约定](INDEX.md)
 
 桌面应用自带 `magnitude` CLI，仅 CLI 安装则单独提供它、用于服务器与无头场景（见[仅 CLI](installation/cli-only.mdx)）。在新终端里运行：
 
@@ -36,9 +36,9 @@ magnitude --help
 | `hardware` | 查看探测到的硬件与内存。 |
 | `devices list` | 列出探测到的 GPU、它们的内存，以及 Magnitude 使用哪些。 |
 | `devices set <selection...>` | 按 `devices list` 里的编号使用特定的 GPU，或用 `auto` 让 Magnitude 选择。 |
-| `memory show` | 显示 RAM 与 VRAM 的限制及对应的物理容量。 |
-| `memory set` | 给 RAM/VRAM 设上限或保留（`--ram-max`、`--ram-reserve`、`--vram-max`、`--vram-reserve`），大小用 `44G` 或 `auto` 这样的形式。加 `--device` 指定一块 GPU。 |
-| `memory reset` | 把每项 RAM 与 VRAM 限制恢复为自动。 |
+| `memory show` | 显示 RAM 与 VRAM 的限制、它们的来源及物理容量。 |
+| `memory set` | 给 RAM/VRAM 设上限或保留（`--ram-max`、`--ram-reserve`、`--vram-max`、`--vram-reserve`），大小用 `44G` 或 `auto` 这样的形式。加 `--device` 为一块 GPU 覆盖全局 VRAM 默认值。 |
+| `memory reset [--device <device>]` | 把每项 RAM 与 VRAM 限制恢复为自动，或清除一块 GPU 的 `--device` 覆盖、让它继承全局 VRAM 默认值。 |
 | `models list` | 列出这台电脑上的模型及其量化、大小、速度、上下文、来源与状态、评估进度。`--all` 加上运行不了的与被隐藏的模型。 |
 | `models recommend` | 显示为这台电脑推荐的模型，各按为它选定的量化并附量化阶梯；默认上限 10 个。 |
 | `models search <query>` | 搜索 Hugging Face，附每个结果的基础模型及其推荐量化在这台机器上的运行方式。 |
